@@ -1,0 +1,312 @@
+import { isPlotSurfaceId } from './plot-surfaces.ts';
+import { indexShoreTiles } from './shore4.ts';
+import { PAYLOAD_FORMAT, PayloadError, packMapBytes, unpackMapBytes } from './map-compression.ts';
+import { SUPPORTED_VERSIONS } from './formats.ts';
+import { localResourcePath } from './resource-id.ts';
+import { industryType } from './industry.ts';
+import type {
+  CityRecord,
+  CrossingRecord,
+  DecodedMap,
+  EncodeMapExtra,
+  FacilityRecord,
+  FacilitySlot,
+  MapData,
+  MapSummary,
+  ModelInstance,
+  NetworkEdge,
+  PlotRing,
+  PlotSurfaceId,
+  TerrainData,
+  TownBlock,
+} from './types.ts';
+
+export { industryType, PAYLOAD_FORMAT, PayloadError, SUPPORTED_VERSIONS };
+export type { DecodedMap, EncodeMapExtra, MapData, MapSummary };
+
+// Published map payload: reversible v4 filters + gzip over the following layout (see map-compression.ts):
+// ( "TF3M" | u32 format | u32 jsonLength | JSON | pad4 | edges | terrain | optional water-only u16 depths (dm) | optional 4 m shore tiles ).
+// Edges: u8 kind per edge (bit0 rail, bits1-2 airport surface), then 8 int32 per edge in decimetres.
+const MAGIC = 0x4d334654; // "TF3M"
+
+type SerializedFacilityRow = [
+  string,
+  number,
+  number,
+  number[],
+  FacilitySlot[],
+  string | null,
+  (number | null)?,
+  PlotRing[]?,
+  Record<number, PlotSurfaceId>?,
+];
+
+interface SerializedMeta {
+  format: number;
+  game: number;
+  date: string | null;
+  sourceSha256?: string;
+  sourceName?: string;
+  edgeCount: number;
+  terrain: { w: number; h: number; left: number; top: number; shore4Bytes?: number };
+  cities: [string, number, number, number, ...number[]][];
+  fac: SerializedFacilityRow[];
+  warnings?: string[];
+  models?: string[];
+  instances?: ModelInstance[];
+  packages?: string[];
+  facilityRefs?: [number, number | null, ...true[]][];
+  roadNodes?: number[];
+  crossings?: CrossingRecord[];
+  townBlocks?: TownBlock[];
+  structures?: [number, ...unknown[]][];
+  edgeTemplateIndex?: number[];
+  edgeTemplates?: string[];
+  [key: string]: unknown;
+}
+
+export function summarize(map: MapData): MapSummary {
+  let rail = 0, road = 0;
+  for (const e of map.edges) if (e[0]) rail++; else road++;
+  const count = (re: RegExp) => map.fac.filter(f => re.test(localResourcePath(f.path))).length;
+  const t = map.terrain;
+  return {
+    game: map.version,
+    date: map.date || null,
+    sourceSha256: map.sourceSha256,
+    widthKm: Math.round(t.w * 8 / 100) / 10,
+    heightKm: Math.round(t.h * 8 / 100) / 10,
+    cities: map.cities.length,
+    industries: map.fac.filter(f => industryType(f.path)).length,
+    facilities: map.fac.length,
+    railStations: count(/^stations\/rail\//),
+    airports: count(/^stations\/air\//),
+    rail,
+    road,
+  };
+}
+
+async function pipe(
+  bytes: Uint8Array,
+  stream: CompressionStream | DecompressionStream,
+): Promise<Uint8Array> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Uint8Array(await new Response(new Blob([copy]).stream().pipeThrough(stream)).arrayBuffer());
+}
+
+export async function encodeMap(map: MapData, extra: EncodeMapExtra = {}): Promise<Uint8Array> {
+  const n = map.edges.length, coast = map.terrain.shore4;
+  const { pixels, depthDm } = map.terrain;
+  const format = depthDm ? 3 : coast ? 2 : 1;
+  let depthBytes = 0;
+  if (depthDm) {
+    if (depthDm.length !== pixels.length) throw new PayloadError('地图水深数据长度不符');
+    for (const height of pixels) if (!height) depthBytes += 2;
+  }
+  const meta: SerializedMeta = {
+    format,
+    game: map.version,
+    date: map.date || null,
+    ...extra,
+    sourceSha256: map.sourceSha256,
+    edgeCount: n,
+    terrain: { w: map.terrain.w, h: map.terrain.h, left: map.terrain.left, top: map.terrain.top },
+    cities: map.cities.map(c => [c.name, c.x, c.y, c.buildings || 0, ...(c.population != null ? [c.population] : [])]),
+    fac: map.fac.map((f): SerializedFacilityRow => {
+      const row: SerializedFacilityRow = [
+        f.path,
+        round(f.x),
+        round(f.y),
+        f.axes.map(v => Math.round(v * 1e4) / 1e4),
+        f.slots,
+        f.name || null,
+      ];
+      if (f.plots) {
+        row.push(f.level ?? null, f.plots);
+        if (f.plotSurfaces) row.push(f.plotSurfaces);
+      } else if (f.level != null) {
+        row.push(f.level);
+      }
+      return row;
+    }),
+    warnings: map.warnings || [],
+    // optional since the first release: placed station/depot models (world matrices) and per-edge templates
+    models: map.models || [],
+    instances: map.instances || [],
+  };
+  if (map.packages) meta.packages = map.packages;
+  // Sparse references keep ordinary maps and earlier v4 facility rows compact.
+  const refs: [number, number | null, ...true[]][] = [];
+  map.fac.forEach((f, i) => {
+    if (f.entityId != null || f.baseResource) refs.push([i, f.entityId ?? null, ...(f.baseResource ? ([true] as [true]) : [])]);
+  });
+  if (refs.length) meta.facilityRefs = refs;
+  if (map.roadNodes?.length) meta.roadNodes = map.roadNodes;
+  if (map.crossings?.length) meta.crossings = map.crossings;
+  if (map.townBlocks?.length) meta.townBlocks = map.townBlocks;
+  if (format >= 2) meta.terrain.shore4Bytes = coast?.length ?? 0;
+  const structures: [number, ...unknown[]][] = [];
+  map.edges.forEach((e, i) => { if (e[11]) structures.push([i, ...e.slice(11, 14)]); });
+  if (structures.length) meta.structures = structures;
+  const templates = new Map<string, number>();
+  meta.edgeTemplateIndex = map.edges.map(e => {
+    const t = e[10] || '';
+    let idx = templates.get(t);
+    if (idx === undefined) {
+      idx = templates.size;
+      templates.set(t, idx);
+    }
+    return idx;
+  });
+  meta.edgeTemplates = [...templates.keys()];
+  const json = new TextEncoder().encode(JSON.stringify(meta));
+  const jsonPad = (json.length + 3) & ~3, kindBytes = (n + 3) & ~3;
+  const buf = new Uint8Array(12 + jsonPad + kindBytes + n * 32 + pixels.length + depthBytes + (coast?.length || 0)), dv = new DataView(buf.buffer);
+  dv.setUint32(0, MAGIC, true); dv.setUint32(4, format, true); dv.setUint32(8, json.length, true);
+  buf.set(json, 12);
+  const o = 12 + jsonPad, kinds = new Uint8Array(buf.buffer, o, n), coords = new Int32Array(buf.buffer, o + kindBytes, n * 8);
+  map.edges.forEach((e, i) => {
+    kinds[i] = (e[0] ? 1 : 0) | ((e[9] || 0) << 1);
+    for (let k = 0; k < 8; k++) coords[i * 8 + k] = Math.round((e[k + 1] as number) * 10);
+  });
+  buf.set(map.terrain.pixels, o + kindBytes + n * 32);
+  if (depthDm) {
+    let at = buf.length - (coast?.length ?? 0) - depthBytes;
+    for (let i = 0; i < pixels.length; i++) if (!pixels[i]) {
+      dv.setUint16(at, depthDm[i], true);
+      at += 2;
+    }
+  }
+  if (coast) buf.set(coast, buf.length - coast.length);
+  return pipe(packMapBytes(buf), new CompressionStream('gzip'));
+}
+
+const round = (v: number): number => Math.round(v * 10) / 10;
+
+// Accept both legacy layouts and the v4 envelope, with or without outer gzip.
+export async function decodeMap(bytes: Uint8Array): Promise<DecodedMap> {
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    try { bytes = await pipe(bytes, new DecompressionStream('gzip')); } catch { throw new PayloadError('地图数据损坏'); }
+  }
+  bytes = unpackMapBytes(bytes);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (dv.getUint32(0, true) !== MAGIC) throw new PayloadError('不是有效的地图数据');
+  const format = dv.getUint32(4, true);
+  const jl = dv.getUint32(8, true);
+  if (12 + jl > bytes.length) throw new PayloadError('地图数据损坏');
+  let meta: SerializedMeta;
+  try { meta = JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + jl))) as SerializedMeta; } catch { throw new PayloadError('地图数据损坏'); }
+  if (meta.sourceSha256 !== undefined && (typeof meta.sourceSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.sourceSha256))) {
+    throw new PayloadError('存档校验信息无效，请重新选择原始存档。');
+  }
+  const n = meta.edgeCount, t = meta.terrain;
+  if (!Number.isInteger(n) || n < 0 || !t || !Number.isInteger(t.w) || !Number.isInteger(t.h)) throw new PayloadError('地图数据损坏');
+  const o = 12 + ((jl + 3) & ~3), kindBytes = (n + 3) & ~3, terrainAt = o + kindBytes + n * 32;
+  const coastLength = format === 1 ? 0 : (t.shore4Bytes as number);
+  const depthAt = terrainAt + t.w * t.h;
+  const coastAt = bytes.length - coastLength;
+  if (!Number.isSafeInteger(coastLength) || coastLength < 0 || t.w < 0 || t.h < 0 || depthAt > coastAt || (format < 3 && depthAt !== coastAt)) throw new PayloadError('地图数据长度不符');
+  const terrain: Omit<TerrainData, 'pixels'> = { w: t.w, h: t.h, left: t.left, top: t.top };
+  if (format === 3) {
+    const pixels = bytes.subarray(terrainAt, depthAt);
+    let expected = 0;
+    for (const height of pixels) if (!height) expected += 2;
+    if (expected !== coastAt - depthAt) throw new PayloadError('地图水深数据长度不符');
+    terrain.depthDm = new Uint16Array(pixels.length);
+    let at = depthAt;
+    for (let i = 0; i < pixels.length; i++) if (!pixels[i]) {
+      terrain.depthDm[i] = dv.getUint16(at, true);
+      at += 2;
+    }
+  }
+  if (format >= 2) {
+    terrain.shore4 = bytes.slice(coastAt);
+    try { indexShoreTiles(terrain.shore4, terrain); } catch { throw new PayloadError('地图岸线数据损坏'); }
+  }
+  const townBlocks = meta.townBlocks ?? [];
+  if (!Array.isArray(townBlocks) || !townBlocks.every(b => Array.isArray(b) && b.length === 6 && b.every(Number.isFinite))) {
+    throw new PayloadError('城市建筑数据损坏');
+  }
+  const aligned = new Uint8Array(depthAt - o);
+  aligned.set(bytes.subarray(o, depthAt));
+  const kinds = new Uint8Array(aligned.buffer, 0, n), coords = new Int32Array(aligned.buffer, kindBytes, n * 8);
+  const edges: NetworkEdge[] = new Array(n), tIndex = meta.edgeTemplateIndex, tNames = meta.edgeTemplates || [];
+  for (let i = 0; i < n; i++) {
+    const e: unknown[] = [kinds[i] & 1];
+    for (let k = 0; k < 8; k++) e.push(coords[i * 8 + k] / 10);
+    e.push(kinds[i] >> 1, (tIndex && tNames[tIndex[i]]) || '');
+    edges[i] = e as NetworkEdge;
+  }
+  const structures = meta.structures ?? [];
+  if (!Array.isArray(structures) || structures.length > edges.length) throw new PayloadError('地图桥隧数据损坏');
+  for (const row of structures) {
+    if (!Array.isArray(row)) throw new PayloadError('地图桥隧数据损坏');
+    const [index, id, from, to] = row;
+    if (!Number.isInteger(index) || !edges[index] || edges[index][11] || typeof id !== 'string' || !id) throw new PayloadError('地图桥隧数据损坏');
+    edges[index][11] = id;
+    if (row.length === 2) continue;
+    if (row.length !== 4 || !Number.isInteger(from) || !Number.isInteger(to)) throw new PayloadError('地图桥隧节点损坏');
+    (edges[index] as unknown[]).push(from, to);
+  }
+  const roadNodes = meta.roadNodes;
+  if (roadNodes !== undefined && (!Array.isArray(roadNodes) ||
+      roadNodes.length !== 2 * edges.filter(e => !e[0] && !e[9]).length ||
+      !roadNodes.every(id => Number.isSafeInteger(id) && id > 0))) throw new PayloadError('道路节点数据损坏');
+  const crossings = meta.crossings ?? [];
+  if (!Array.isArray(crossings) || !crossings.every(c => Array.isArray(c) && typeof c[0] === 'string' && Number.isFinite(c[1]) && Number.isFinite(c[2]))) throw new PayloadError('地图道口数据损坏');
+  if (meta.packages != null && (!Array.isArray(meta.packages) || meta.packages.length > 4096 ||
+      !meta.packages.every(s => typeof s === 'string' && s.length <= 256))) throw new PayloadError('地图资源包信息损坏');
+  const refs = new Map<number, Pick<FacilityRecord, 'entityId' | 'baseResource'>>();
+  if (!Array.isArray(meta.facilityRefs ?? [])) throw new PayloadError('地图设施标识损坏');
+  for (const row of meta.facilityRefs ?? []) {
+    if (!Array.isArray(row)) throw new PayloadError('地图设施标识损坏');
+    const [i, entityId, baseResource] = row;
+    if (!Number.isInteger(i) || i < 0 || i >= meta.fac.length || refs.has(i) ||
+        (entityId !== null && !(Number.isSafeInteger(entityId) && entityId >= 0)) ||
+        (baseResource !== undefined && baseResource !== true)) throw new PayloadError('地图设施标识损坏');
+    refs.set(i, { ...(entityId != null && { entityId }), ...(baseResource && { baseResource }) });
+  }
+  return {
+    ...(meta.packages && { packages: meta.packages }),
+    version: meta.game,
+    date: meta.date,
+    sourceSha256: meta.sourceSha256,
+    sourceName: meta.sourceName || null,
+    warnings: meta.warnings || [],
+    terrain: { ...terrain, pixels: aligned.subarray(kindBytes + n * 32) },
+    edges,
+    townBlocks,
+    crossings,
+    ...(roadNodes && { roadNodes }),
+    cities: meta.cities.map(([name, x, y, buildings, population]) => {
+      const city: CityRecord = { name, x, y, buildings };
+      if (Number.isSafeInteger(population) && population >= 0) city.population = population;
+      return city;
+    }),
+    fac: meta.fac.map(([path, x, y, axes, slots, name, level, plots, surfaces], i): FacilityRecord => {
+      if (plots != null && (!Array.isArray(plots) || !plots.every(ring => Array.isArray(ring) &&
+          ring.length >= 7 && ring.length % 2 === 1 && (ring[0] === 0 || ring[0] === 1) && ring.every(Number.isFinite))))
+        throw new PayloadError('地图地块数据损坏');
+      if (surfaces != null && (!plots || typeof surfaces !== 'object' || Array.isArray(surfaces) ||
+          !Object.entries(surfaces).every(([index, id]) => /^(0|[1-9]\d*)$/.test(index) &&
+            Number(index) < plots.length && typeof id === 'string' && isPlotSurfaceId(id)))) {
+        throw new PayloadError('地图地块数据损坏');
+      }
+      return {
+        ...refs.get(i),
+        ...(plots && { plots }),
+        ...(surfaces && { plotSurfaces: surfaces }),
+        path,
+        x,
+        y,
+        axes,
+        slots,
+        ...(level != null && Number.isInteger(level) && level >= 0 && level <= 4 && { level }),
+        ...(name ? { name } : {}),
+      };
+    }),
+    models: meta.models || [],
+    instances: meta.instances || [],
+  };
+}

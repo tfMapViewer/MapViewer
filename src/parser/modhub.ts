@@ -1,0 +1,47 @@
+// The archive is read in the existing parser worker. Only the selected .sav is inflated.
+import { SaveError } from './parse.ts';
+import type { ParseProgressCallback } from '../shared/types.ts';
+
+const MAX_SAVE = 2 ** 31;
+const lastPart = (name: string): string => name.split(/[\\/]/).pop() || name;
+
+export async function saveFromArchive(
+  file: File,
+  choose: (names: string[]) => Promise<number>,
+  progress: ParseProgressCallback,
+): Promise<File> {
+  const signature = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+  if (signature[0] !== 0x50 || signature[1] !== 0x4b) return file;
+  progress('正在检查存档包', null);
+  const { ZipReader, BlobReader, ERR_INVALID_CRC32 } = await import('../vendor/zip-2.25.0.min.js');
+  const reader = new ZipReader(new BlobReader(file), { useWebWorkers: false });
+  try {
+    const saves = [];
+    for await (const entry of reader.getEntriesGenerator()) {
+      if (!entry.directory && /\.sav$/i.test(entry.filename) && !entry.filename.startsWith('__MACOSX/')) saves.push(entry);
+    }
+    if (!saves.length) throw new SaveError('压缩包里没有 .sav 存档。请选择包含存档的 ZIP 文件。');
+    const index = saves.length === 1 ? 0 : await choose(saves.map(e => e.filename));
+    const entry = saves[index];
+    if (!entry || entry.encrypted) throw new SaveError('无法打开所选存档，文件可能已加密。');
+    if (entry.uncompressedSize > MAX_SAVE) throw new SaveError('所选存档超过 2 GiB。');
+    progress('正在解压所选存档', null);
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let total = 0;
+    await entry.getData(new WritableStream<Uint8Array>({ write(chunk) {
+      total += chunk.length;
+      if (total > MAX_SAVE || total > entry.uncompressedSize) throw new SaveError('存档包的文件大小不符。');
+      const copy = new Uint8Array(chunk.byteLength);
+      copy.set(chunk);
+      chunks.push(copy);
+    } }), { checkSignature: true });
+    if (total !== entry.uncompressedSize) throw new SaveError('存档包内容不完整。');
+    return new File(chunks, lastPart(entry.filename));
+  } catch (err: unknown) {
+    if (err instanceof SaveError) throw err;
+    if (err instanceof Error && err.message === ERR_INVALID_CRC32) {
+      throw new SaveError('压缩包内的存档未通过完整性校验。请重新获取压缩包，或选择完整的 .sav 文件。');
+    }
+    throw new SaveError('无法解压 ZIP 存档包，文件可能损坏或压缩格式不受支持。');
+  } finally { await reader.close(); }
+}

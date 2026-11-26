@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-36.58630 -36.59997 73.49994 73.49994">
+  <g id="structure" transform="translate(-36.58630 -36.59997) scale(0.30624975) translate(-.5 -.5)">
+    <path id="pier" d="M2.7 2.7H55.3V55.3H2.7Z" fill="#a76f47" />
+    <path id="plinth" d="M5 5H53V53H5Z" fill="#b47c54" />
+    <path id="bearing" d="M9 9H50V50H9Z" fill="#aa7554" />
+    <g transform="rotate(90 120 120)">
+      <use href="#pier" />
+      <use href="#plinth" />
+      <use href="#bearing" />
+    </g>
+    <g transform="rotate(180 120 120)">
+      <use href="#pier" />
+      <use href="#plinth" />
+      <use href="#bearing" />
+    </g>
+    <g transform="rotate(270 120 120)">
+      <use href="#pier" />
+      <use href="#plinth" />
+      <use href="#bearing" />
+    </g>
+    <path id="envelope" d="M55 22C60.6 35 90.9 45.2 120 45.2C149.1 45.2 179.3 35 185 22L218 55C205 60.6 194.8 90.9 194.8 120C194.8 149.1 205 179.3 218 185L185 218C179.3 205 149.1 194.8 120 194.8C90.9 194.8 60.7 205 55 218L22 185C35 179.3 45.2 149.1 45.2 120C45.2 90.9 35 60.7 22 55L55 22Z" fill="#b47c54" />
+    <path id="apron" d="M55 27C60.6 40 90.9 50.2 120 50.2C149.1 50.2 179.3 40 185 27L166 73H74Z" fill="#aa7554" />
+    <path id="arch" d="M55 27C60.6 40 90.9 50.2 120 50.2C149.1 50.2 179.3 40 185 27" fill="none" stroke="#a16c4b" stroke-width="2.6" stroke-linejoin="round" />
+    <path id="ties" d="M59 29v3.5M67 34.8v3.5M75 38.6v3.5M83 41.4v3.5M91 43.5v3.5M99 45v3.5M107 46v3.5M115 46.6v3.5M123 46.7v3.5M131 46.2v3.5M139 45.3v3.5M147 43.9v3.5M155 41.9v3.5M163 39.4v3.5M171 35.9v3.5M179 30.8v3.5" fill="none" stroke="#99694d" stroke-width="1.35" stroke-linejoin="round" />
+    <path id="floor" stroke="#bd855d" stroke-width=".9" stroke-linejoin="round" d="M97.5 64.3H142.3V67.8L134.5 78.5H105.3L97.8 68.3Z" fill="#99694d" />
+    <g transform="rotate(90 120 120)">
+      <use href="#apron" />
+      <use href="#arch" />
+      <use href="#ties" />
+      <use href="#floor" />
+    </g>
+    <g transform="rotate(180 120 120)">
+      <use href="#apron" />
+      <use href="#arch" />
+      <use href="#ties" />
+      <use href="#floor" />
+    </g>
+    <g transform="rotate(270 120 120)">
+      <use href="#apron" />
+      <use href="#arch" />
+      <use href="#ties" />
+      <use href="#floor" />
+    </g>
+    <path id="light-face" d="M44.8 9.2L60.2 34.9L74.2 56.6L86.5 74.5L97.1 88.9L105.8 100L112.6 108.1L117.3 113.5L120 116.4L120.8 117.2L117.4 117.4L116.6 116.6L113.7 113.7L108.4 108.4L100.4 100.4L89.4 89.4L75.2 75.2L57.7 57.7L36.5 36.5L11.3 11.3Z" fill="#b47c54" />
+    <path id="shade-face" d="M11.3 11.3L36.5 36.5L57.7 57.7L75.2 75.2L89.4 89.4L100.4 100.4L108.4 108.4L113.7 113.7L116.6 116.6L117.4 117.4L117.2 120.8L116.4 120L113.5 117.3L108.1 112.6L100 105.8L88.9 97.1L74.5 86.5L56.6 74.2L34.9 60.2L9.2 44.8Z" fill="#a16c4b" />
+    <path id="light-truss" d="M44.8 9.2L36.5 36.5M11.3 11.3L60.2 34.9M60.2 34.9L57.7 57.7M36.5 36.5L74.2 56.6M74.2 56.6L75.2 75.2M57.7 57.7L86.5 74.5M86.5 74.5L89.4 89.4M75.2 75.2L97.1 88.9M97.1 88.9L100.4 100.4M89.4 89.4L105.8 100M105.8 100L108.4 108.4M100.4 100.4L112.6 108.1M112.6 108.1L113.7 113.7M108.4 108.4L117.3 113.5M117.3 113.5L116.6 116.6M113.7 113.7L120 116.4M120 116.4L117.4 117.4M116.6 116.6L120.8 117.2" fill="none" stroke="#8c5c40" stroke-width="1.7" stroke-linejoin="round" />
+    <path id="shade-truss" d="M11.3 11.3L34.9 60.2M9.2 44.8L36.5 36.5M36.5 36.5L56.6 74.2M34.9 60.2L57.7 57.7M57.7 57.7L74.5 86.5M56.6 74.2L75.2 75.2M75.2 75.2L88.9 97.1M74.5 86.5L89.4 89.4M89.4 89.4L100 105.8M88.9 97.1L100.4 100.4M100.4 100.4L108.1 112.6M100 105.8L108.4 108.4M108.4 108.4L113.5 117.3M108.1 112.6L113.7 113.7M113.7 113.7L116.4 120M113.5 117.3L116.6 116.6M116.6 116.6L117.2 120.8M116.4 120L117.4 117.4" fill="none" stroke="#bd855d" stroke-width="1.65" stroke-linejoin="round" />
+    <path id="bands" d="M44.8 9.2L11.3 11.3L9.2 44.8M60.2 34.9L36.5 36.5L34.9 60.2M74.2 56.6L57.7 57.7L56.6 74.2M86.5 74.5L75.2 75.2L74.5 86.5M97.1 88.9L89.4 89.4L88.9 97.1M105.8 100L100.4 100.4L100 105.8M112.6 108.1L108.4 108.4L108.1 112.6M117.3 113.5L113.7 113.7L113.5 117.3M120 116.4L116.6 116.6L116.4 120" fill="none" stroke="#945f3e" stroke-width="1.4" stroke-linejoin="round" />
+    <path id="rails" d="M44.8 9.2L60.2 34.9L74.2 56.6L86.5 74.5L97.1 88.9L105.8 100L112.6 108.1L117.3 113.5L120 116.4L120.8 117.2M9.2 44.8L34.9 60.2L56.6 74.2L74.5 86.5L88.9 97.1L100 105.8L108.1 112.6L113.5 117.3L116.4 120L117.2 120.8" fill="none" stroke="#945f3e" stroke-width="2.3" stroke-linejoin="round" />
+    <path id="hip" d="M11.3 11.3L117.4 117.4" fill="none" stroke="#8c5c40" stroke-width="2.8" stroke-linejoin="round" />
+    <path id="hip-light" d="M11.3 11.3L117.4 117.4" fill="none" stroke="#c9ae85" stroke-width="1.15" stroke-linejoin="round" />
+    <g transform="rotate(90 120 120)">
+      <use href="#light-face" />
+      <use href="#shade-face" />
+      <use href="#light-truss" />
+      <use href="#shade-truss" />
+      <use href="#bands" />
+      <use href="#rails" />
+      <use href="#hip" />
+      <use href="#hip-light" />
+    </g>
+    <g transform="rotate(180 120 120)">
+      <use href="#light-face" />
+      <use href="#shade-face" />
+      <use href="#light-truss" />
+      <use href="#shade-truss" />
+      <use href="#bands" />
+      <use href="#rails" />
+      <use href="#hip" />
+      <use href="#hip-light" />
+    </g>
+    <g transform="rotate(270 120 120)">
+      <use href="#light-face" />
+      <use href="#shade-face" />
+      <use href="#light-truss" />
+      <use href="#shade-truss" />
+      <use href="#bands" />
+      <use href="#rails" />
+      <use href="#hip" />
+      <use href="#hip-light" />
+    </g>
+    <path id="lower-deck" d="M50 50H190V190H50ZM60 60V180H180V60Z" fill="#99694d" />
+    <path d="M60 60H180V180H60ZM61.6 61.6V178.4H178.4V61.6Z" fill="#bd855d" />
+    <path id="upper-deck" d="M88 85.5H152L154.5 88V152L152 154.5H88L85.5 152V88Z" fill="#c9ae85" />
+    <path d="M89 87H151L153 89V151L151 153H89L87 151V89Z" fill="#a16c4b" />
+    <path d="M90.5 89H149.5L151 90.5V149.5L149.5 151H90.5L89 149.5V90.5Z" fill="#c9ae85" />
+    <path d="M92.5 91.5H147.5L148.5 92.5V147.5L147.5 148.5H92.5L91.5 147.5V92.5Z" fill="#aa7554" />
+    <path d="M92 92H148L130 110H110Z" fill="#b47c54" />
+    <path d="M148 92V148L130 130V110Z" fill="#aa7554" />
+    <path d="M92 148H148L130 130H110Z" fill="#a16c4b" />
+    <path id="spire-braces" d="M94 94L120 101.5 146 94M101.5 101.5L120 94 138.5 101.5M101.5 101.5H138.5M101.5 101.5L120 106.5 138.5 101.5M106.5 106.5L120 101.5 133.5 106.5M106.5 106.5H133.5M106.5 106.5L120 110 133.5 106.5" fill="none" stroke="#98694a" stroke-width=".48" stroke-linejoin="round" />
+    <use href="#spire-braces" transform="rotate(90 120 120)" />
+    <use href="#spire-braces" transform="rotate(180 120 120)" />
+    <use href="#spire-braces" transform="rotate(270 120 120)" />
+    <path d="M110 110H130V130H110Z" fill="#bd855d" />
+    <path d="M113 113H127V127H113Z" fill="#99694d" />
+    <path id="cap-corners" fill="#c9ae85" d="M109.2 107.5L107.5 109l2.7 2.5 1.6-1.5ZM130.5 107.8l-2.5 2.2 1.8 1.8 1.4-1.8ZM129.5 128.2l-1.5 1.6 2.5 2.4.7-2.4ZM110.2 128.2l-2.7 2.6 1.5 1.4 2.8-2.4Z" />
+    <path id="cap-lips" fill="#8c5c40" d="M114.8 128.5H125l-2.2-1.5H117ZM111.2 114.8V125l1.6-2.2V117Z" />
+    <path id="tip-braces" d="M113.7 113.7L120 117 126.3 113.7M117 117L120 113.7 123 117" fill="none" stroke="#b3815b" stroke-width=".36" />
+    <use href="#tip-braces" transform="rotate(90 120 120)" />
+    <use href="#tip-braces" transform="rotate(180 120 120)" />
+    <use href="#tip-braces" transform="rotate(270 120 120)" />
+    <path d="M117 117H123V123H117Z" fill="#a27256" />
+  </g>
+</svg>

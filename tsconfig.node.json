@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "rootDir": "src",
+    "outDir": "dist/node",
+    "allowJs": true,
+    "checkJs": false,
+    "rewriteRelativeImportExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "sourceMap": false
+  },
+  "include": [
+    "src/shared/**/*.ts",
+    "src/parser/**/*.ts",
+    "src/viewer/**/*.ts",
+    "src/vendor/fzstd.js",
+    "src/vendor/noble-sha256.js",
+    "src/vendor/zip-2.25.0.min.js"
+  ],
+  "exclude": [
+    "**/*.d.ts",
+    "src/parser/worker.ts",
+    "src/client/**/*",
+    "src/viewer/viewer-page.ts"
+  ]
+}
