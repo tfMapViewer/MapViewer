@@ -142,30 +142,49 @@ export function drawGrid(
   W: number,
   H: number,
   labels = true,
+  cosine = 1,
+  sine = 0,
 ): void {
-  const left = Math.max(0, ox + t.left * z), right = Math.min(W, ox + (t.left + t.w * 8) * z);
-  const top = Math.max(0, oy - t.top * z), bottom = Math.min(H, oy - (t.top - t.h * 8) * z);
-  if (left >= right || top >= bottom) return;
+  // Intersect each world grid line with both the map and the viewport.
+  // Use the upper or left visible end to place the label in screen space.
   const step = gridSpacing(z);
-  const label = (n: number) => (step >= 1000 ? (n / 1000) + ' km' : n + ' m');
+  const cx = (cosine * (W / 2 - ox) + sine * (H / 2 - oy)) / z;
+  const cy = (sine * (W / 2 - ox) - cosine * (H / 2 - oy)) / z;
+  const rx = (Math.abs(cosine) * W + Math.abs(sine) * H) / (2 * z);
+  const ry = (Math.abs(sine) * W + Math.abs(cosine) * H) / (2 * z);
+  const left = Math.max(t.left, cx - rx), right = Math.min(t.left + t.w * 8, cx + rx);
+  const bottom = Math.max(t.top - t.h * 8, cy - ry), top = Math.min(t.top, cy + ry);
+  if (left >= right || bottom >= top) return;
   ctx.save();
-  ctx.beginPath(); ctx.rect(left, top, right - left, bottom - top); ctx.clip();
   ctx.beginPath();
   ctx.font = '10px system-ui, sans-serif';
   ctx.fillStyle = '#405349';
   ctx.strokeStyle = 'rgba(249,247,226,.85)'; ctx.lineWidth = 2;
-  for (let n = Math.ceil((left - ox) / (z * step)) * step; ox + n * z < right; n += step) {
-    const x = ox + n * z;
-    ctx.moveTo(x, top); ctx.lineTo(x, bottom);
-    if (labels) { ctx.strokeText(label(n), x + 3, top + 12); ctx.fillText(label(n), x + 3, top + 12); }
-  }
-  for (let n = Math.floor((oy - top) / (z * step)) * step; oy - n * z < bottom; n -= step) {
-    const y = oy - n * z;
-    ctx.moveTo(left, y); ctx.lineTo(right, y);
-    if (labels && y > top + 24) {
-      ctx.strokeText(label(n), left + 4, y - 3); ctx.fillText(label(n), left + 4, y - 3);
+  function line(x: number, y: number, wx: number, wy: number, n: number) {
+    const sx = ox + (cosine * x + sine * y) * z, sy = oy + (sine * x - cosine * y) * z;
+    const dx = (cosine * wx + sine * wy) * z, dy = (sine * wx - cosine * wy) * z;
+    let start = 0, end = 1;
+    for (const [origin, delta, limit] of [[sx, dx, W], [sy, dy, H]]) {
+      if (delta === 0) {
+        if (origin < 0 || origin > limit) return;
+      } else {
+        const lo = -origin / delta, hi = (limit - origin) / delta;
+        start = Math.max(start, Math.min(lo, hi));
+        end = Math.min(end, Math.max(lo, hi));
+      }
+    }
+    if (start >= end) return;
+    ctx.moveTo(sx + start * dx, sy + start * dy);
+    ctx.lineTo(sx + end * dx, sy + end * dy);
+    if (labels) {
+      const near = (Math.abs(dx) > Math.abs(dy) ? dx : dy) < 0 ? end : start;
+      const lx = Math.min(W - 40, sx + near * dx + 3), ly = Math.min(H - 3, sy + near * dy + 12);
+      const label = step >= 1000 ? (n / 1000) + ' km' : n + ' m';
+      ctx.strokeText(label, lx, ly); ctx.fillText(label, lx, ly);
     }
   }
+  for (let x = Math.ceil(left / step) * step; x < right; x += step) line(x, bottom, 0, top - bottom, x);
+  for (let y = Math.ceil(bottom / step) * step; y < top; y += step) line(left, y, right - left, 0, y);
   const pen = mapLineScale(z);
   ctx.lineWidth = .65 * pen; ctx.strokeStyle = 'rgba(53,73,63,.30)';
   ctx.setLineDash([3 * pen, 5 * pen]); ctx.stroke();

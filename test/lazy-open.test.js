@@ -434,3 +434,207 @@ test('community pagination keeps 404s, links and sort consistent after startup a
     await context.close();
   }
 });
+
+test('middle drag rotates the local preview and releases outside the canvas', { skip: skipReason }, async () => {
+  const page = await browser.newPage();
+  try {
+    await page.addInitScript(() => { window.__tf3EnableBench = true; });
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('rotation.sav'));
+    await page.waitForFunction(() => window.__tf3Viewer?.view.map && document.querySelector('#overlay').hidden);
+    const canvas = await page.locator('#map').boundingBox();
+    const x = Math.floor(canvas.x + canvas.width / 2), y = Math.floor(canvas.y + canvas.height / 2);
+    const camera = () => page.evaluate(() => {
+      const { view } = window.__tf3Viewer;
+      return [view.cx, view.cy, view.z, view.angle];
+    });
+    await page.evaluate(() => {
+      window.rotationPicks = 0;
+      window.__tf3Viewer.view.onInfo = () => { window.rotationPicks++; };
+    });
+    const initial = await camera();
+    await page.mouse.move(x, y);
+    await page.mouse.down({ button: 'middle' });
+    assert.deepEqual(await camera(), initial);
+    await page.mouse.move(x + 74, y, { steps: 6 });
+    const rotated = [...initial.slice(0, 3), 37];
+    assert.deepEqual(await camera(), rotated);
+    await page.mouse.move(x + 74, canvas.y - 2);
+    await page.mouse.up({ button: 'middle' });
+    await page.mouse.move(x, y);
+    assert.deepEqual(await camera(), rotated);
+    assert.equal(await page.evaluate(() => window.rotationPicks), 0);
+    await page.mouse.down({ button: 'left' });
+    await page.mouse.move(x + 40, y + 20);
+    await page.mouse.up({ button: 'left' });
+    const panned = await camera();
+    const radians = 37 * Math.PI / 180, a = Math.cos(radians), b = Math.sin(radians);
+    assert.ok(Math.abs(panned[0] - (rotated[0] - (40 * a + 20 * b) / rotated[2])) < 1e-6);
+    assert.ok(Math.abs(panned[1] - (rotated[1] - (40 * b - 20 * a) / rotated[2])) < 1e-6);
+    await page.mouse.wheel(0, -100);
+    await page.waitForFunction(old => window.__tf3Viewer.view.z > old, panned[2]);
+    const zoomed = await camera();
+    const dx = x + 40 - (canvas.x + canvas.width / 2), dy = y + 20 - (canvas.y + canvas.height / 2);
+    const delta = 1 / panned[2] - 1 / zoomed[2];
+    assert.ok(Math.abs(zoomed[0] - panned[0] - (dx * a + dy * b) * delta) < 1e-6);
+    assert.ok(Math.abs(zoomed[1] - panned[1] - (dx * b - dy * a) * delta) < 1e-6);
+    assert.equal(zoomed[3], 37);
+    await page.click('#north');
+    await page.waitForFunction(() => window.__tf3Viewer.view.angle === 0);
+    assert.deepEqual(await camera(), [...zoomed.slice(0, 3), 0]);
+  } finally {
+    await page.close();
+  }
+});
+
+test('camera buttons ease, accept interruption, and respect reduced motion', { skip: skipReason }, async () => {
+  const page = await browser.newPage();
+  try {
+    await page.addInitScript(() => { window.__tf3EnableBench = true; });
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('motion.sav'));
+    await page.waitForFunction(() => window.__tf3Viewer?.view.map && document.querySelector('#overlay').hidden);
+    // Advance the viewer's animation clock independently of host rendering speed.
+    await page.clock.install();
+    const state = () => page.evaluate(() => {
+      const { cx, cy, z, angle, framing } = window.__tf3Viewer.view;
+      return { cx, cy, z, angle, framing };
+    });
+    const click = id => page.locator(id).evaluate(button => button.click());
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
+    await page.evaluate(() => window.__tf3Viewer.view.setCamera(20, 30, .2, 350));
+    await click('#north');
+    await page.clock.runFor(96);
+    const mid = await state();
+    assert.ok(mid.angle > 350 && mid.angle < 360);
+    assert.deepEqual([mid.cx, mid.cy, mid.z], [20, 30, .2]);
+    await page.clock.runFor(300);
+    assert.equal((await state()).angle, 0);
+
+    await click('#rotate');
+    await click('#rotate');
+    await page.clock.runFor(600);
+    assert.equal((await state()).angle, 180);
+
+    await click('#rotate');
+    await page.clock.runFor(80);
+    await page.mouse.move(450, 300);
+    await page.mouse.down();
+    const stopped = await state();
+    assert.ok(stopped.angle > 180 && stopped.angle < 270);
+    await page.clock.runFor(600);
+    assert.deepEqual(await state(), stopped);
+    await page.mouse.up();
+
+    await click('#plus');
+    await page.clock.runFor(112);
+    assert.ok((await state()).z > .2 && (await state()).z < .32);
+    await page.clock.runFor(250);
+    assert.equal((await state()).z, .2 * 1.6);
+    await click('#fit');
+    await page.clock.runFor(550);
+    assert.equal((await state()).framing, 'contain');
+
+    await page.evaluate(() => window.__tf3Viewer.view.focus({ x: 10, y: 20, city: true }));
+    await page.clock.runFor(240);
+    const flight = await state();
+    assert.notEqual(flight.cx, 10);
+    assert.notEqual(flight.z, .24);
+    await page.clock.runFor(400);
+    assert.deepEqual(await state(), { cx: 10, cy: 20, z: .24, angle: stopped.angle, framing: null });
+
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await click('#north');
+    assert.equal((await state()).angle, 0);
+    await click('#fill');
+    assert.equal((await state()).framing, 'cover');
+  } finally {
+    await page.close();
+  }
+});
+
+test('published camera survives framing, resize and reload while default links stay adaptive', { skip: skipReason }, async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
+  try {
+    await page.addInitScript(() => {
+      window.__tf3EnableBench = true;
+      window.cameraWrites = [];
+      const replace = history.replaceState.bind(history);
+      history.replaceState = (state, title, url) => {
+        if (url && new URL(url, location.href).pathname.startsWith('/m/')) window.cameraWrites.push(String(url));
+        replace(state, title, url);
+      };
+    });
+    const ready = () => page.waitForFunction(() => window.__tf3Viewer?.view.map && document.querySelector('#overlay').hidden);
+    const openSave = async name => {
+      await page.goto(base);
+      await page.setInputFiles('#file', minimalValidSave(name));
+      await ready();
+    };
+    const publish = async () => {
+      await page.click('#publish summary');
+      await page.click('#publish-form button[type=submit]');
+      await page.waitForURL(url => url.pathname.startsWith('/m/'));
+    };
+    const camera = () => page.evaluate(() => {
+      const { cx, cy, z, angle } = window.__tf3Viewer.view;
+      return [Number(cx.toFixed(1)), Number(cy.toFixed(1)), Number(z.toFixed(6)), angle];
+    });
+    const hashCamera = () => new URL(page.url()).hash.slice(2).split(',').map(Number);
+
+    await openSave('default.sav');
+    await publish();
+    const defaultUrl = page.url();
+    assert.equal(new URL(defaultUrl).hash, '');
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.waitForFunction(() => window.__tf3Viewer.view.cv.width === Math.round(390 * devicePixelRatio));
+    assert.equal(new URL(page.url()).hash, '');
+    assert.equal(await page.evaluate(() => window.cameraWrites.length), 1);
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openSave('chosen.sav');
+    await page.mouse.move(500, 350);
+    await page.mouse.down({ button: 'middle' });
+    await page.mouse.move(574, 350);
+    await page.mouse.up({ button: 'middle' });
+    await page.click('#fit');
+    const chosen = await camera();
+    assert.equal(chosen[3], 37);
+    await publish();
+    assert.deepEqual(hashCamera(), chosen);
+    assert.equal(await page.evaluate(() => window.cameraWrites.length), 1);
+
+    await page.reload();
+    await ready();
+    assert.deepEqual(await camera(), chosen);
+    await page.click('#fit');
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.waitForFunction(old => {
+      const zoom = window.__tf3Viewer.view.z.toFixed(6);
+      return Number(zoom) !== old && location.hash.split(',')[2] === zoom;
+    }, chosen[2]);
+    const resized = await camera();
+    assert.deepEqual(hashCamera(), resized);
+    assert.equal(await page.inputValue('#share-url'), page.url());
+    await page.reload();
+    await ready();
+    assert.deepEqual(await camera(), resized);
+
+    // Navigate through the SPA while the previous map has a pending camera write.
+    await page.evaluate(url => {
+      document.querySelector('#plus').click();
+      const link = document.createElement('a');
+      link.href = url;
+      link.dataset.link = '';
+      document.body.append(link);
+      link.click();
+    }, defaultUrl);
+    await page.waitForURL(defaultUrl);
+    await ready();
+    await page.waitForTimeout(160);
+    assert.equal(page.url(), defaultUrl);
+    assert.equal(await page.evaluate(() => window.__tf3Viewer.view.framing), 'initial');
+  } finally {
+    await page.close();
+  }
+});

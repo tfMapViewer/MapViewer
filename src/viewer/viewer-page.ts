@@ -23,7 +23,7 @@ import { loadCatalog } from './assets.ts';
 import { menuAssets, infrastructureLabel } from './infrastructure.ts';
 import { climates } from './climates.ts';
 import { loadResourceLanguage } from './resource-names.ts';
-import { MapView, facilityKind, wholeMapSize } from './map-view.ts';
+import { MapView, facilityKind, normalizeAngle, wholeMapSize } from './map-view.ts';
 import type { MapFraming, MapPoint, MarkerDisplayMode } from './map-view.ts';
 import { decodeMap, encodeMap, summarize, PAYLOAD_FORMAT } from '../shared/mapdata.ts';
 import type {
@@ -68,6 +68,8 @@ export interface ViewerController {
 }
 
 interface LocalDraftState {
+  angle?: number;
+  turns?: number; // Earlier local drafts stored quarter turns.
   camera: MapFraming | [number, number, number];
   title: string;
   author: string;
@@ -111,6 +113,7 @@ interface LocalSession {
 
 export function createViewerController(host: ViewerHost): ViewerController {
   const layerBox = (k: string): HTMLInputElement => $<HTMLInputElement>('input[data-layer=' + k + ']');
+  let sharedMapId: string | null = null;
   let cameraTimer: ReturnType<typeof setTimeout> | undefined;
   let infoTimer: ReturnType<typeof setTimeout> | undefined;
   const markerModes: Record<string, MarkerDisplayMode> = {};
@@ -137,17 +140,23 @@ export function createViewerController(host: ViewerHost): ViewerController {
     markerModes,
     industryFilter: () => $<HTMLSelectElement>('#industryKind').value,
     onInfo: p => showInfo(p),
-    onCameraChange: () => {
+    onCameraChange: reason => {
+      if (reason === 'animation') {
+        $('#north-arrow').style.transform = `rotate(${view.angle}deg)`;
+        return;
+      }
+      const orientationChanged = updateOrientation();
       if (location.pathname === '/local') {
         rememberLocalView();
-        if ($<HTMLDetailsElement>('#publish').open && coverSource.value === 'view' && !local?.publishing) {
+        if ($<HTMLDetailsElement>('#publish').open && (coverSource.value === 'view' || (orientationChanged && coverSource.value === 'whole')) && !local?.publishing) {
           clearCover();
           publishButton.disabled = true;
           coverTimer = setTimeout(() => { void prepareCover(); }, 150);
         }
-      } else {
+      } else if (sharedMapId && location.pathname === '/m/' + sharedMapId) {
         clearTimeout(cameraTimer);
-        cameraTimer = setTimeout(updateViewLink, 120);
+        if (reason === 'resize') updateViewLink();
+        else cameraTimer = setTimeout(updateViewLink, 120);
       }
     },
     onZoom: (zoom, interval) => {
@@ -198,6 +207,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
   exportForm.onsubmit = async event => {
     event.preventDefault();
     if (!view.map) return;
+    view.stopCameraMotion();
     const button = (event.submitter || exportForm.querySelector('button')) as HTMLButtonElement;
     if (exportForm.getAttribute('aria-busy') === 'true') return;
     exportForm.setAttribute('aria-busy', 'true');
@@ -227,14 +237,28 @@ export function createViewerController(host: ViewerHost): ViewerController {
     }
   };
 
-  $('#fill').onclick = () => { view.fit('cover'); updateViewLink(); };
-  $('#fit').onclick = () => { view.fit(); updateViewLink(); };
+  let displayedAngle = -1;
+  function updateOrientation(force = false): boolean {
+    if (!view.map) return false;
+    $('#north-arrow').style.transform = `rotate(${view.angle}deg)`;
+    if (!force && displayedAngle === view.angle) return false;
+    displayedAngle = view.angle;
+    for (const option of exportMetresPerPixel().options) {
+      const { width, height } = wholeMapSize(view.map!.terrain, Number(option.value), view.angle);
+      option.textContent = option.value + ' 米/像素 · ' + width + ' × ' + height;
+    }
+    return true;
+  }
+  $('#rotate').onclick = () => view.rotateCamera();
+  $('#north').onclick = () => view.rotateCamera(true);
+  $('#fill').onclick = () => view.fit('cover', true);
+  $('#fit').onclick = () => view.fit('contain', true);
   const zoomTools = $('.zoom-tools');
   new ResizeObserver(() => {
     $('#viewer-controls').style.setProperty('--zoom-tools-width', zoomTools.offsetWidth + 'px');
   }).observe(zoomTools);
-  $('#plus').onclick = () => view.zoom(1.6);
-  $('#minus').onclick = () => view.zoom(1 / 1.6);
+  $('#plus').onclick = () => view.zoomByButton(1.6);
+  $('#minus').onclick = () => view.zoomByButton(1 / 1.6);
   $$<HTMLInputElement>('[data-layer]').forEach(a => { a.onchange = () => view.draw(); });
   layerBox('annotations').onchange = () => {
     $<HTMLFieldSetElement>('#marker-options').disabled = !layerBox('annotations').checked;
@@ -324,18 +348,15 @@ export function createViewerController(host: ViewerHost): ViewerController {
 
   function showMap(map: MapData): void {
     view.setMap(map);
-    for (const option of exportMetresPerPixel().options) {
-      const { width, height } = wholeMapSize(map.terrain, Number(option.value));
-      option.textContent = option.value + ' 米/像素 · ' + width + ' × ' + height;
-    }
+    updateOrientation(true);
     updateTerrainKeys();
     layerBox('houses').disabled = !map.townBlocks?.length;
     const hasIsland = view.landmarks.some(p => p.landmark?.id === 'lighthouse' && p.plan);
     for (const layer of ['islandTerrain', 'islandStructure']) {
       (layerBox(layer).closest('label') as HTMLElement).hidden = !hasIsland;
     }
-    const at = location.hash.match(/^#@(-?[\d.]+),(-?[\d.]+),([\d.]+)$/); // #@x,y,zoom opens at a spot
-    if (at) view.setCamera(+at[1], +at[2], +at[3]);
+    const at = location.hash.match(/^#@(-?[\d.]+),(-?[\d.]+),([\d.]+)(?:,(-?\d+(?:\.\d+)?))?$/);
+    if (at) view.setCamera(+at[1], +at[2], +at[3], Number(at[4] || 0));
     updatePlaceMenus('');
     const info = $('#info');
     info.textContent = '点选城市、设施或水域可查看信息，放大可看建筑细节';
@@ -499,6 +520,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
   function rememberLocalView(): void {
     if (!local?.map || local.map !== view.map || location.pathname !== '/local') return;
     const state: LocalDraftState = {
+      angle: view.angle,
       camera: view.framing || [view.cx, view.cy, view.z],
       title: publishTitle.value,
       author: publishAuthor.value,
@@ -632,6 +654,8 @@ export function createViewerController(host: ViewerHost): ViewerController {
         publishListed.checked = state.listed;
         coverSource.value = state.coverSource === 'view' || (state.coverSource === 'upload' && local.uploadCover)
           ? state.coverSource : 'whole';
+        view.angle = normalizeAngle(state.angle ?? (state.turns ?? 0) * 90);
+        updateOrientation();
         if (Array.isArray(state.camera)) view.setCamera(...state.camera);
         else if (state.camera === 'cover' || state.camera === 'contain') view.fit(state.camera);
       }
@@ -755,8 +779,8 @@ export function createViewerController(host: ViewerHost): ViewerController {
       if (local === current && location.pathname === '/local') {
         publishDetails.open = false;
         publishDetails.hidden = true;
-        history.replaceState(null, '', '/m/' + m.id);
-        if (!view.framing) updateViewLink();
+        sharedMapId = m.id;
+        history.replaceState(null, '', '/m/' + m.id + selectedCameraHash());
         renderSharedHeader(m, true);
         pageVisit(location.pathname);
         viewedMap(m.id);
@@ -784,7 +808,11 @@ export function createViewerController(host: ViewerHost): ViewerController {
   }
 
   function cameraHash(): string {
-    return '#@' + [view.cx.toFixed(1), view.cy.toFixed(1), view.z.toFixed(6)].join(',');
+    return '#@' + [view.cx.toFixed(1), view.cy.toFixed(1), view.z.toFixed(6)].join(',') + (view.angle ? ',' + Number(view.angle.toFixed(6)) : '');
+  }
+
+  function selectedCameraHash(): string {
+    return view.framing === 'initial' ? '' : cameraHash();
   }
 
   function shareUrl(id = location.pathname.slice(3)): string {
@@ -793,10 +821,9 @@ export function createViewerController(host: ViewerHost): ViewerController {
   }
 
   function updateViewLink(): void {
-    if (location.pathname === '/local') { rememberLocalView(); return; }
-    if (!view.map || !location.pathname.startsWith('/m/')) return;
-    const hash = cameraHash();
-    if (location.hash !== hash) history.replaceState(null, '', location.pathname + hash);
+    if (!view.map || !sharedMapId || location.pathname !== '/m/' + sharedMapId) return;
+    const hash = selectedCameraHash();
+    if (location.hash !== hash) history.replaceState(history.state, '', location.pathname + location.search + hash);
     shareUrlInput.value = shareUrl();
   }
 
@@ -894,7 +921,9 @@ export function createViewerController(host: ViewerHost): ViewerController {
       const [map] = await Promise.all([decodeMap(bytes), dictionaryReady]);
       if (ticket !== host.getViewingTicket()) return;
       overlay();
+      sharedMapId = id;
       showMap(map);
+      shareUrlInput.value = shareUrl(id);
       viewedMap(id);
       $('#v-meta').append(...readingNotes(map));
     } catch (err: unknown) {
@@ -913,6 +942,8 @@ export function createViewerController(host: ViewerHost): ViewerController {
     renderLocal,
     renderShared,
     onRouteChange(path: string) {
+      sharedMapId = null;
+      view.stopCameraMotion();
       clearTimeout(cameraTimer);
       if (path !== '/local' && local?.remote && activeLoad) {
         activeLoad.cancel(); activeLoad = null; local = null;

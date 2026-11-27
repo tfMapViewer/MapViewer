@@ -78,18 +78,17 @@ test('MapView public framing and zoom anchor contracts match declarations', () =
     view.fit('contain');
     assert.equal(view.framing, 'contain');
 
-    view.setCamera(100, 200, 0.5);
-    assert.equal(view.framing, null);
-    // Zooming around an off-centre CSS anchor (600, 150) keeps the world coordinate under that anchor fixed.
-    const anchorX = 600, anchorY = 150;
-    const worldBeforeX = view.cx + (anchorX - 400) / view.z;
-    const worldBeforeY = view.cy - (anchorY - 300) / view.z;
-    view.zoom(2, anchorX, anchorY);
-    const worldAfterX = view.cx + (anchorX - 400) / view.z;
-    const worldAfterY = view.cy - (anchorY - 300) / view.z;
-    assert.ok(Math.abs(worldAfterX - worldBeforeX) < 1e-6);
-    assert.ok(Math.abs(worldAfterY - worldBeforeY) < 1e-6);
-    assert.equal(view.z, 1);
+    // World deltas for the screen offset (200, -150) in each orientation.
+    for (const [turns, [dx, dy]] of [[200, 150], [-150, 200], [-200, -150], [150, -200]].entries()) {
+      view.setCamera(100, 200, 0.5, turns * 90);
+      assert.equal(view.framing, null);
+      view.zoom(2, 600, 150);
+      assert.deepEqual([view.cx, view.cy, view.z], [100 + dx, 200 + dy, 1]);
+      view.fit('contain');
+      assert.equal(view.z, turns % 2 ? 800 / 1600 : 600 / 1600);
+      view.fit('cover');
+      assert.equal(view.z, turns % 2 ? 600 / 800 : 800 / 800);
+    }
   } finally {
     globalThis.ResizeObserver = originalRO;
     globalThis.requestAnimationFrame = originalRAF;

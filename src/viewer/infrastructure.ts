@@ -356,15 +356,14 @@ export function drawBuoys(
 export function drawBuoyMarkers(
   ctx: CanvasRenderingContext2D,
   v: InfraRenderView,
-  ox: number,
-  oy: number,
+  project: (x: number, y: number) => [number, number],
   width: number,
   height: number,
 ): void {
   if (!v.isEnabled('infra') || !v.art?.infra) return;
   for (const spot of v.art.infra.markers) {
     if (spot.asset.group !== 'buoy') continue;
-    const x = ox + spot.x * v.z, y = oy - spot.y * v.z, radius = Math.max(3, (spot.radius ?? 0) * v.z + 1.5);
+    const [x, y] = project(spot.x, spot.y), radius = Math.max(3, (spot.radius ?? 0) * v.z + 1.5);
     if (x + radius < 0 || x - radius > width || y + radius < 0 || y - radius > height) continue;
     ctx.beginPath(); ctx.arc(x, y, radius, 0, 2 * Math.PI);
     ctx.strokeStyle = '#f3eee0'; ctx.lineWidth = 3; ctx.stroke();

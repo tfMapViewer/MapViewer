@@ -1,3 +1,4 @@
+import { interpolateCamera, type CameraPose } from './camera-motion.ts';
 import { COVER_EDGE, encodeCover } from './map-cover.ts';
 import { labelText, missionEntities, resourceKey } from './resource-names.ts';
 import { plotSurfaces } from './plot-surfaces.ts';
@@ -11,7 +12,7 @@ import { headquartersShape } from './headquarters.ts';
 import { landmarkConstruction, placedLandmarks } from './landmarks.ts';
 import { contourInterval, displayedInterval, drawContours, drawGrid } from './topography.ts';
 import type { ContourTile } from './topography.ts';
-// Canvas map renderer: climate palettes, north up. Ported from tf3-experiments/industry4-analysis/save-map.html.
+// Canvas map renderer: climate palettes, north up by default. Ported from tf3-experiments/industry4-analysis/save-map.html.
 // Close up, station and depot buildings are drawn from the asset pack's top-view plans using the world matrices
 // read from the save; anything without a plan keeps the simplified drawing.
 import {
@@ -117,7 +118,7 @@ export interface MapViewOptions {
   markerModes: Record<string, MarkerDisplayMode>;
   industryFilter: () => string;
   onInfo: (point: MapPoint | null) => void;
-  onCameraChange: () => void;
+  onCameraChange: (reason?: 'animation' | 'resize') => void;
   onZoom: (zoom: number, interval: number) => void;
 }
 
@@ -343,8 +344,14 @@ function industryBadgeOffset(p: MapPoint, v: MapView): number {
   if (!p.industry || v.z >= INDUSTRY_ZOOM) return 0;
   const base = p.planId ? v.art?.industryBases.get(p.planId) : undefined;
   if (!base) return p.plots?.length ? 10 : 0;
-  const [a, , c] = p.axes!, [left, top, right, bottom] = base.bounds;
-  return 10 + v.z * (Math.max(a * left, a * right) + Math.max(-c * top, -c * bottom));
+  return 10 + v.z * footprintRight(p.axes!, base.bounds, v);
+}
+
+// Right edge in screen-axis metres for a plan whose SVG Y points down.
+function footprintRight([ax, ay, bx, by]: NonNullable<MapPoint['axes']>, [left, top, right, bottom]: Bounds4, v: MapView): number {
+  const [a, b] = v.basis;
+  const u = a * ax + b * ay, w = -(a * bx + b * by);
+  return Math.max(u * left, u * right) + Math.max(w * top, w * bottom);
 }
 
 function sitePaint(
@@ -392,7 +399,7 @@ export function buildPoints(map: MapData, dictionary?: ResourceDictionary | null
       for (const [id] of site.slots) {
         const cell = Math.floor(id / 320);
         const x = (cell % 200 - 100) * 8, y = (Math.floor(cell / 200) - 100) * 8;
-        radius = Math.max(radius, Math.hypot(site.x + a*x + c*y - lm.x, site.y + b*x + d*y - lm.y));
+        radius = Math.max(radius, Math.hypot(site.x + a * x + c*y - lm.x, site.y + b * x + d*y - lm.y));
       }
       point.hqWorldRadius = radius + 64 * Math.hypot(...site.axes);
     }
@@ -407,10 +414,29 @@ export function buildPoints(map: MapData, dictionary?: ResourceDictionary | null
   return points;
 }
 
-// Each overview terrain cell spans eight metres in both world axes.
-export function wholeMapSize(terrain: TerrainBounds, metresPerPixel: number): { width: number; height: number } {
-  const pixelsPerCell = 8 / metresPerPixel;
-  return { width: Math.round(terrain.w * pixelsPerCell), height: Math.round(terrain.h * pixelsPerCell) };
+// The camera reflects world Y, then rotates clockwise. The resulting matrix
+// is its own inverse, so projection and picking use the same basis.
+const cardinalBases = [[1, 0], [0, 1], [-1, 0], [0, -1]] as const;
+function rotationBasis(angle: number): readonly [number, number] {
+  if (angle % 90 === 0) return cardinalBases[angle / 90];
+  const radians = angle * Math.PI / 180;
+  return [Math.cos(radians), Math.sin(radians)];
+}
+
+export function normalizeAngle(angle: number): number {
+  if (!Number.isFinite(angle)) return 0;
+  const remainder = angle % 360;
+  return remainder < 0 ? (remainder + 360) % 360 : remainder;
+}
+
+function orientedSize(width: number, height: number, angle = 0) {
+  const [a, b] = rotationBasis(angle);
+  return { width: Math.abs(a) * width + Math.abs(b) * height, height: Math.abs(b) * width + Math.abs(a) * height };
+}
+
+export function wholeMapSize(terrain: TerrainBounds, metresPerPixel: number, angle = 0): { width: number; height: number } {
+  const size = orientedSize(terrain.w * 8, terrain.h * 8, angle);
+  return { width: Math.ceil(size.width / metresPerPixel), height: Math.ceil(size.height / metresPerPixel) };
 }
 
 // Zoom is measured in CSS pixels per metre. Use the opening crop as the overview
@@ -446,7 +472,7 @@ export class MapView {
   ctx: CanvasRenderingContext2D;
   onInfo: (point: MapPoint | null) => void;
   onZoom: (zoom: number, interval: number) => void;
-  onCameraChange: () => void;
+  onCameraChange: (reason?: 'animation' | 'resize') => void;
   isEnabled: (layer: string) => boolean;
   industryFilter: () => string;
   markerModes: Record<string, MarkerDisplayMode>;
@@ -459,6 +485,12 @@ export class MapView {
   cx = 0;
   cy = 0;
   z = 1;
+  angle = 0;
+  get basis() { return rotationBasis(this.angle); }
+  projectDelta(x: number, y: number): [number, number] {
+    const [a, b] = this.basis;
+    return [a * x + b * y, b * x - a * y];
+  }
   openingZoom = 1;
   framing: MapFraming | null = null;
   drag: [number, number, number, number] | null = null;
@@ -482,6 +514,14 @@ export class MapView {
   townAreas: TownAreaTile[] = [];
   catalogReady: Promise<void> = Promise.resolve();
   panRaster: PanRasterCache | null = null;
+  private motion: {
+    from: CameraPose;
+    to: CameraPose;
+    start: number;
+    duration: number;
+    framing: MapFraming | null;
+    repeat?: 'rotate' | 'zoom';
+  } | null = null;
   frame = 0;
   finishShore = false;
   labelHits: LabelHit[] = [];
@@ -520,28 +560,48 @@ export class MapView {
       if (e.button === 0) { e.preventDefault(); this.zoom(1.6, e.offsetX, e.offsetY); }
     });
     const pointers = new Map<number, [number, number]>();
+    let rotation: { pointer: number; x: number; angle: number } | null = null;
+    canvas.addEventListener('auxclick', e => { if (e.button === 1) e.preventDefault(); });
     canvas.addEventListener('pointerdown', e => {
+      if (rotation) return;
+      if (e.button === 0 || e.button === 1) this.stopCameraMotion();
+      if (e.pointerType === 'mouse' && e.button === 1 && this.map && !pointers.size) {
+        e.preventDefault();
+        rotation = { pointer: e.pointerId, x: e.clientX, angle: this.angle };
+        canvas.setPointerCapture(e.pointerId);
+        return;
+      }
+      if (e.button !== 0) return;
       pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
       canvas.setPointerCapture(e.pointerId);
       if (pointers.size === 1) this.drag = [e.clientX, e.clientY, this.cx, this.cy];
       else { this.endDrag(); this.pinch = this.pinchState(pointers); }
     });
     canvas.addEventListener('pointermove', e => {
+      if (rotation?.pointer === e.pointerId) {
+        if (!(e.buttons & 4)) { rotation = null; return; }
+        const angle = rotation.angle + (e.clientX - rotation.x) / 2;
+        this.setCamera(this.cx, this.cy, this.z, angle);
+        return;
+      }
       if (!pointers.has(e.pointerId)) return;
       pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
       if (pointers.size === 2 && this.pinch) {
         const now = this.pinchState(pointers);
-        this.zoom(now.d / this.pinch.d, now.x, now.y);
+        if (this.pinch.d && now.d) this.zoom(now.d / this.pinch.d, this.pinch.x, this.pinch.y, now.x, now.y);
         this.pinch = now;
       } else if (this.drag) {
         const dx = e.clientX - this.drag[0], dy = e.clientY - this.drag[1];
         if (dx || dy) this.framing = null;
-        this.cx = this.drag[2] - dx / this.z;
-        this.cy = this.drag[3] + dy / this.z;
+        const [wx, wy] = this.projectDelta(dx, dy);
+        this.cx = this.drag[2] - wx / this.z;
+        this.cy = this.drag[3] - wy / this.z;
         this.draw(true);
       }
     });
     const up = (e: PointerEvent) => {
+      if (rotation?.pointer === e.pointerId) { rotation = null; return; }
+      if (!pointers.has(e.pointerId)) return;
       if (this.drag && Math.hypot(e.clientX - this.drag[0], e.clientY - this.drag[1]) < 4 && this.map) {
         this.pick(e.offsetX, e.offsetY);
       }
@@ -551,19 +611,27 @@ export class MapView {
     };
     canvas.addEventListener('pointerup', up);
     const cancel = (e: PointerEvent) => {
+      if (rotation?.pointer === e.pointerId) rotation = null;
       if (!pointers.delete(e.pointerId)) return;
       this.endDrag(); this.pinch = null;
     };
     canvas.addEventListener('pointercancel', cancel);
     canvas.addEventListener('lostpointercapture', cancel);
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.framing) this.fit(this.framing);
+      const framing = this.motion?.framing ?? this.framing;
+      if (framing) {
+        const { cx, cy, z, motion } = this;
+        this.fit(framing);
+        if ((motion && !this.motion) || cx !== this.cx || cy !== this.cy || z !== this.z) this.onCameraChange('resize');
+      }
       else this.draw();
     });
     this.resizeObserver.observe(canvas);
   }
 
   destroy(): void {
+    this.motion = null;
+    cancelAnimationFrame(this.frame);
     iconWaiters.delete(this.redraw);
     this.resizeObserver.disconnect();
   }
@@ -580,7 +648,9 @@ export class MapView {
   }
 
   setMap(map: MapData): void {
+    this.motion = null;
     loadIcons();
+    this.angle = 0;
     this.map = map;
     const airportEdges = map.edges.filter(e => e[9]);
     this.airLanes = indexAirLanes(airportEdges);
@@ -708,54 +778,115 @@ export class MapView {
 
   bounds(): DOMRect { return this.cv.getBoundingClientRect(); }
 
-  fit(framing: MapFraming = 'contain'): void {
+  fit(framing: MapFraming = 'contain', animate = false): void {
     if (!this.map) return;
-    this.framing = framing;
-    const t = this.map.terrain, { width, height } = this.bounds();
+    const t = this.map.terrain, rect = this.bounds();
+    const { width, height } = orientedSize(rect.width, rect.height, this.angle);
     if (!width || !height) return;
-    this.cx = t.left + t.w * 4; this.cy = t.top - t.h * 4;
+    let cx = t.left + t.w * 4, cy = t.top - t.h * 4;
     const horizontal = width / (t.w * 8), vertical = height / (t.h * 8);
     this.openingZoom = Math.max(horizontal, vertical);
-    this.z = framing === 'contain' ? Math.min(horizontal, vertical) : Math.max(horizontal, vertical);
+    const mapSize = orientedSize(t.w * 8, t.h * 8, this.angle);
+    const z = framing === 'contain' ? Math.min(rect.width / mapSize.width, rect.height / mapSize.height) : this.openingZoom;
     if (framing === 'initial' && t.w !== t.h) {
       const city = largestCity(this.map.cities.filter(c =>
         c.x >= t.left && c.x <= t.left + t.w * 8 && c.y <= t.top && c.y >= t.top - t.h * 8));
       if (city) {
-        this.cx = includeCity(this.cx, city.x, width / this.z, t.w * 8);
-        this.cy = includeCity(this.cy, city.y, height / this.z, t.h * 8);
+        cx = includeCity(cx, city.x, width / z, t.w * 8);
+        cy = includeCity(cy, city.y, height / z, t.h * 8);
       }
     }
-    this.draw();
+    const target = { cx, cy, z, angle: this.angle };
+    if (animate) this.animateCamera(target, { duration: 460, framing });
+    else {
+      this.motion = null;
+      Object.assign(this, target);
+      this.framing = framing;
+      this.draw();
+    }
   }
 
-  setCamera(x: number, y: number, zoom: number): void {
+  setCamera(x: number, y: number, zoom: number, angle = this.angle): void {
     if (![x, y, zoom].every(Number.isFinite) || zoom <= 0) return;
+    this.motion = null;
     this.framing = null;
+    this.angle = normalizeAngle(angle);
     this.cx = x; this.cy = y; this.z = zoom;
     this.onCameraChange();
     this.draw();
   }
 
-  zoom(k: number, x = this.bounds().width / 2, y = this.bounds().height / 2): void {
+  stopCameraMotion(): void {
+    if (!this.motion) return;
+    this.motion = null;
+    this.onCameraChange();
+  }
+
+  animateCamera(target: CameraPose, {
+    duration = 450, framing = null, repeat,
+  }: { duration?: number; framing?: MapFraming | null; repeat?: 'rotate' | 'zoom' } = {}): void {
+    if (![target.cx, target.cy, target.z, target.angle, duration].every(Number.isFinite) || target.z <= 0) return;
+    // Rotation clicks accumulate clockwise. Other moves take the shortest arc.
+    const delta = normalizeAngle(target.angle - this.angle + 180) - 180;
+    const to = repeat === 'rotate' ? target : { ...target, angle: this.angle + delta };
+    const from = { cx: this.cx, cy: this.cy, z: this.z, angle: this.angle };
+    this.framing = null;
+    const stationary = from.cx === to.cx && from.cy === to.cy && from.z === to.z && from.angle === to.angle;
+    if (duration <= 0 || stationary || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      this.motion = null;
+      Object.assign(this, to);
+      this.angle = normalizeAngle(to.angle);
+      this.framing = framing;
+      this.onCameraChange();
+    } else {
+      this.motion = { from, to, start: performance.now(), duration, framing, repeat };
+    }
+    this.draw();
+  }
+
+  rotateCamera(reset = false): void {
+    if (!this.map) return;
+    const remaining = this.motion?.repeat === 'rotate' ? normalizeAngle(this.motion.to.angle - this.angle) : 0;
+    const arc = reset ? ((540 - this.angle) % 360) - 180 : remaining + 90;
+    this.animateCamera({ cx: this.cx, cy: this.cy, z: this.z, angle: this.angle + arc }, {
+      duration: Math.min(600, 200 + Math.abs(arc) * 1.4), repeat: reset ? undefined : 'rotate',
+    });
+  }
+
+  zoomByButton(factor: number): void {
+    if (!this.map) return;
+    const z = this.limitedZoom((this.motion?.repeat === 'zoom' ? this.motion.to.z : this.z) * factor);
+    this.animateCamera({ cx: this.cx, cy: this.cy, z, angle: this.angle }, { duration: 250, repeat: 'zoom' });
+  }
+
+  private limitedZoom(target: number): number {
+    const r = this.bounds(), t = this.map!.terrain;
+    const mapSize = orientedSize(t.w * 8, t.h * 8, this.angle);
+    const overview = Math.min(r.width / mapSize.width, r.height / mapSize.height);
+    return Math.max(Math.min(.002, overview), Math.min(Math.max(12, this.z), target));
+  }
+
+  zoom(k: number, x = this.bounds().width / 2, y = this.bounds().height / 2, toX = x, toY = y): void {
     if (!this.map) return;
     const old = this.z, r = this.bounds();
-    const t = this.map.terrain;
-    const overview = Math.min(r.width / (t.w * 8), r.height / (t.h * 8));
-    const zoom = Math.max(Math.min(.002, overview), Math.min(Math.max(12, old), old * k));
+    const zoom = this.limitedZoom(old * k);
     const delta = 1 / old - 1 / zoom;
-    this.setCamera(this.cx + (x - r.width / 2) * delta, this.cy - (y - r.height / 2) * delta, zoom);
+    const [dx, dy] = this.projectDelta((x - r.width / 2) * delta + (x - toX) / zoom,
+      (y - r.height / 2) * delta + (y - toY) / zoom);
+    this.setCamera(this.cx + dx, this.cy + dy, zoom);
   }
 
   focus(p: MapPoint): void {
     const local = p.city ? '' : localResourcePath(p.path || '');
     const zoom = p.city ? .24 : local.startsWith('stations/rail/') ? 1.65 : local.startsWith('stations/air/') ? 1.1 : .65;
     const { x, y } = p.warehouseSite || p;
-    this.setCamera(x, y, zoom);
+    this.animateCamera({ cx: x, cy: y, z: zoom, angle: this.angle }, { duration: 550 });
   }
 
   pick(ox: number, oy: number): void {
     if (!this.map) return;
-    const r = this.bounds(), x = this.cx + (ox - r.width / 2) / this.z, y = this.cy - (oy - r.height / 2) / this.z;
+    const r = this.bounds(), [dx, dy] = this.projectDelta(ox - r.width / 2, oy - r.height / 2);
+    const x = this.cx + dx / this.z, y = this.cy + dy / this.z;
     let best: MapPoint | null = null, bd = Infinity;
     const annotations = this.isEnabled('annotations');
     if (annotations) {
@@ -847,13 +978,32 @@ export class MapView {
     // New art, shoreline detail and layer changes invalidate a captured frame.
     if (!panOnly && this.panRaster) this.panRaster.valid = false;
     if (this.frame) return;
-    this.frame = requestAnimationFrame(() => { this.frame = 0; this.paint(); });
+    this.frame = requestAnimationFrame(now => {
+      this.frame = 0;
+      const motion = this.motion;
+      if (motion) {
+        const progress = (now - motion.start) / motion.duration;
+        const pose = interpolateCamera(motion.from, motion.to, progress);
+        Object.assign(this, pose);
+        this.angle = normalizeAngle(pose.angle);
+        if (progress >= 1) {
+          this.framing = motion.framing;
+          this.motion = null;
+        }
+        this.onCameraChange(this.motion ? 'animation' : undefined);
+      }
+      this.paint();
+      if (this.motion) this.draw();
+    });
   }
 
   paint(): void {
     const r = this.bounds(), d = devicePixelRatio || 1;
     if (!r.width || !r.height) return;
-    if (this.map) this.openingZoom = Math.max(r.width / (8 * this.map.terrain.w), r.height / (8 * this.map.terrain.h));
+    if (this.map) {
+      const { width, height } = orientedSize(r.width, r.height, this.angle);
+      this.openingZoom = Math.max(width / (8 * this.map.terrain.w), height / (8 * this.map.terrain.h));
+    }
     if (this.map && this.scaleZoom !== this.z) {
       this.scaleZoom = this.z;
       this.onZoom(this.z, displayedInterval(this.contourInterval, this.z));
@@ -911,14 +1061,14 @@ export class MapView {
       }
     };
     const patch = (x: number, y: number, w: number, h: number): void => pieces(x, y, w, h, (px, py, cols, rows, i, j) => {
-      const cx = cache.cx + (x + i + cols / 2 - bw / 2) / scale;
-      const cy = cache.cy - (y + j + rows / 2 - bh / 2) / scale;
+      const [wx, wy] = this.projectDelta(x + i + cols / 2 - bw / 2, y + j + rows / 2 - bh / 2);
+      const cx = cache.cx + wx / scale, cy = cache.cy + wy / scale;
       renderWorld(ctx, this, cols / dpr, rows / dpr, dpr, true, cx, cy, px, py);
     });
     let dx = 0, dy = 0;
     if (cache.valid && cache.scale === scale && cache.dpr === dpr && buffer.width === bw && buffer.height === bh) {
-      dx = Math.round((this.cx - cache.cx) * scale);
-      dy = Math.round((cache.cy - this.cy) * scale);
+      const [sx, sy] = this.projectDelta(this.cx - cache.cx, this.cy - cache.cy);
+      dx = Math.round(sx * scale); dy = Math.round(sy * scale);
     } else {
       if (buffer.width !== bw) buffer.width = bw;
       if (buffer.height !== bh) buffer.height = bh;
@@ -927,8 +1077,8 @@ export class MapView {
     }
     const shiftX = Math.abs(dx) > pad ? dx : 0, shiftY = Math.abs(dy) > pad ? dy : 0;
     if (shiftX || shiftY) {
-      cache.cx += shiftX / scale;
-      cache.cy -= shiftY / scale;
+      const [wx, wy] = this.projectDelta(shiftX, shiftY);
+      cache.cx += wx / scale; cache.cy += wy / scale;
       if (Math.abs(shiftX) >= bw || Math.abs(shiftY) >= bh) {
         cache.originX = cache.originY = 0;
         patch(0, 0, bw, bh);
@@ -952,9 +1102,10 @@ export class MapView {
     if (format === 'svg') {
       const map = this.map!, t = map.terrain;
       const z = whole ? 1 / metresPerPixel : this.z;
-      const { width, height } = whole ? wholeMapSize(t, metresPerPixel) : this.bounds();
+      const { width, height } = whole ? wholeMapSize(t, metresPerPixel, this.angle) : this.bounds();
       const cx = whole ? t.left + t.w * 4 : this.cx;
       const cy = whole ? t.top - t.h * 4 : this.cy;
+      const [a, b] = this.basis, [sx, sy] = this.projectDelta(cx, cy);
       await this.catalogReady;
       if (this.map !== map) throw new Error('地图已切换，请重新导出。');
       const groups: string[] = [];
@@ -982,7 +1133,7 @@ export class MapView {
       }
       if (!groups.length) throw new Error('当前没有可导出的道路或铁路，请检查图层。');
       return new Blob([
-        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><g fill="none" transform="matrix(${z} 0 0 ${-z} ${width / 2 - cx * z} ${height / 2 + cy * z})">${groups.join('')}</g></svg>`,
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><g fill="none" transform="matrix(${a * z} ${b * z} ${b * z} ${-a * z} ${width / 2 - sx * z} ${height / 2 - sy * z})">${groups.join('')}</g></svg>`,
       ], { type: 'image/svg+xml' });
     }
     const canvas = await this.rasterImage(whole, metresPerPixel);
@@ -995,8 +1146,9 @@ export class MapView {
 
   async rasterImage(whole: boolean, metresPerPixel: number, maxEdge = Infinity): Promise<HTMLCanvasElement> {
     const map = this.map!, t = map.terrain;
-    const { width, height } = wholeMapSize(t, metresPerPixel);
+    const { width, height } = wholeMapSize(t, metresPerPixel, this.angle);
     const z = 1 / metresPerPixel, cx = t.left + t.w * 4, cy = t.top - t.h * 4;
+    const angle = this.angle;
     const ratio = Math.min(1, maxEdge / Math.max(this.cv.width, this.cv.height));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, whole ? width : Math.round(this.cv.width * ratio));
@@ -1007,7 +1159,7 @@ export class MapView {
     if (whole) {
       await Promise.all([this.landmarkArtReady, this.mapArtReady]);
       if (this.map !== map) throw new Error('地图已切换，请重新导出。');
-      const camera = Object.assign(Object.create(this), { cx, cy, z, finishShore: true }) as MapView;
+      const camera = Object.assign(Object.create(this), { cx, cy, z, angle, finishShore: true }) as MapView;
       render(ctx, camera, canvas.width, canvas.height, 1, true);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.globalCompositeOperation = 'destination-over';
@@ -1023,7 +1175,8 @@ export class MapView {
 
   async thumbnail(whole = true): Promise<Blob> {
     const t = this.map!.terrain;
-    const metresPerPixel = 8 * Math.max(t.w, t.h) / COVER_EDGE;
+    const size = orientedSize(t.w * 8, t.h * 8, this.angle);
+    const metresPerPixel = Math.max(size.width, size.height) / COVER_EDGE;
     return encodeCover(await this.rasterImage(whole, metresPerPixel, COVER_EDGE));
   }
 }
@@ -1149,15 +1302,17 @@ function renderWorld(
   ctx.setTransform(dpr, 0, 0, dpr, px, py);
   ctx.clearRect(0, 0, W, H);
   if (!map) return;
-  const ox = W / 2 - cx * z, oy = H / 2 + cy * z;
+  const [a, b] = v.basis, [sx0, sy0] = v.projectDelta(cx, cy);
+  const ox = W / 2 - sx0 * z, oy = H / 2 - sy0 * z;
+  const { width, height } = orientedSize(W, H, v.angle);
   // visible world rectangle, with a margin for wide objects
-  const view: Bounds4 = [cx - W / 2 / z - 80, cy - H / 2 / z - 80, cx + W / 2 / z + 80, cy + H / 2 / z + 80];
+  const view: Bounds4 = [cx - width / 2 / z - 80, cy - height / 2 / z - 80, cx + width / 2 / z + 80, cy + height / 2 / z + 80];
   const inView = (b: Bounds4) => b[2] >= view[0] && b[0] <= view[2] && b[3] >= view[1] && b[1] <= view[3];
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, 0, W, H);
   ctx.clip();
-  ctx.setTransform(dpr * z, 0, 0, -dpr * z, px + dpr * ox, py + dpr * oy);
+  ctx.setTransform(dpr * z * a, dpr * z * b, dpr * z * b, -dpr * z * a, px + dpr * ox, py + dpr * oy);
   const t = map.terrain;
   // terrain: only the visible part of the 8 m/px base image
   const sx = Math.max(0, Math.floor((view[0] - t.left) / 8)), sy = Math.max(0, Math.floor((t.top - view[3]) / 8));
@@ -1278,7 +1433,7 @@ function renderWorld(
     }
   } else drawNetwork(ctx, v, v.edges, inView);
   const h = painter(ctx);
-  drawFacilities(ctx, v, ox, oy, W, H, h);
+  drawFacilities(ctx, v, view, h);
   drawBuildings(ctx, v, inView, h);
   if (infra) {
     drawBuoys(ctx, v, view, drawPlan);
@@ -1343,16 +1498,18 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
   v.infraMarkersVisible = false;
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const z = v.z, ox = W / 2 - v.cx * z, oy = H / 2 + v.cy * z;
+  const z = v.z, [a, b] = v.basis, [sx, sy] = v.projectDelta(v.cx, v.cy);
+  const ox = W / 2 - sx * z, oy = H / 2 - sy * z;
+  const project = (x: number, y: number): [number, number] => [ox + (a * x + b * y) * z, oy + (b * x - a * y) * z];
   const annotations = v.isEnabled('annotations');
   if (labels && v.isEnabled('grid')) {
-    drawGrid(ctx, v.map!.terrain, z, ox, oy, W, H, annotations && labelOpacity(z) > 0);
+    drawGrid(ctx, v.map!.terrain, z, ox, oy, W, H, annotations && labelOpacity(z) > 0, a, b);
   }
   if (!annotations) { ctx.restore(); return; }
   const styles = markerStyles(v, labels);
   if (styles.infra.icon) {
     ctx.globalAlpha = styles.infra.icon;
-    drawBuoyMarkers(ctx, v, ox, oy, W, H);
+    drawBuoyMarkers(ctx, v, project, W, H);
     v.infraMarkersVisible = true;
   }
   const placed: { x: number; y: number; p: MapPoint; alpha: number }[] = [], filter = v.industryFilter();
@@ -1361,7 +1518,8 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
       : p.landmark ? styles.landmark : p.warehouse ? styles.infra : styles.other;
     if (!(style.icon || style.name) || (p.industry && filter && p.industry !== filter)) continue;
     const position = p.warehouseSite || p;
-    const x = ox + position.x * z + industryBadgeOffset(p, v), y = oy - position.y * z;
+    const [anchorX, y] = project(position.x, position.y);
+    const x = anchorX + industryBadgeOffset(p, v);
     if (x < 0 || x > W || y < 0 || y > H) continue;
     const size = p.city ? 18 : 16; // screen-space markers, in CSS pixels
     const hasPlan = Boolean(
@@ -1389,8 +1547,7 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
     if (style.name && y >= 18) { // Leave room above the anchor for a complete label.
       let offset = icon ? size / 2 + 2 : p.city && !style.icon ? 0 : 5;
       if (p.shape && p.axes) {
-        const [left, top, right, bottom] = p.shape.bounds, [a, , c] = p.axes;
-        offset = z * (Math.max(a * left, a * right) + Math.max(-c * top, -c * bottom)) + 3;
+        offset = z * footprintRight(p.axes, p.shape.bounds, v) + 3;
       }
       placed.push({ x: x + offset, y: y - 3, p, alpha: style.name });
     }
@@ -1649,11 +1806,10 @@ function painter(ctx: CanvasRenderingContext2D): PainterHelper {
   return h;
 }
 
-function drawFacilities(ctx: CanvasRenderingContext2D, v: MapView, ox: number, oy: number, W: number, H: number, h: PainterHelper): void {
-  const z = v.z;
+function drawFacilities(ctx: CanvasRenderingContext2D, v: MapView, view: Bounds4, h: PainterHelper): void {
   if (!v.isEnabled('fac')) return;
   for (const p of v.map!.fac) {
-    if (!p.slots.length || landmarkConstruction(p.path) || Math.abs(ox + p.x * z - W / 2) > W / 2 + 600 * z || Math.abs(oy - p.y * z - H / 2) > H / 2 + 600 * z) continue;
+    if (!p.slots.length || landmarkConstruction(p.path) || p.x < view[0] - 600 || p.y < view[1] - 600 || p.x > view[2] + 600 || p.y > view[3] + 600) continue;
     let cached = v.fallbacks.get(p);
     if (!cached || cached.art !== v.art) {
       cached = { ops: stationFallback(p, v.art), art: v.art };

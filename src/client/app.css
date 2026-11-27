@@ -240,7 +240,7 @@ body.dragging .drag-veil { display: grid; }
 .zoom-tools { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 5px; flex-shrink: 0; }
 .zoom-tools .btn { width: 36px; height: 33px; padding: 0; font-size: 12px; }
 #plus, #minus { font-size: 17px; }
-.compass { color: var(--muted); font-size: 11px; }
+#north-arrow { display: inline-block; }
 .map-scale { position: absolute; right: calc(var(--edge) + var(--zoom-tools-width, 72px) + 6px); bottom: var(--edge); padding: 4px 7px; font-size: 11px; text-align: center; white-space: nowrap; }
 .map-scale:empty { display: none; }
 .map-scale span { display: block; height: 5px; border: solid #d8e3dc; border-width: 0 1px 1px; }
@@ -302,7 +302,6 @@ summary { cursor: pointer; }
   .map-tools, .dock { width: 100%; }
   .float-bottom { flex-direction: column-reverse; align-items: flex-end; gap: 6px; }
   .zoom-tools { flex-direction: row; }
-  .compass { display: none; }
   .dock { flex-wrap: nowrap; }
   #places { flex: 1; max-width: none; }
   .map-scale { right: auto; left: var(--edge); bottom: calc(var(--edge) + 52px); }
