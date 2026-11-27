@@ -35,7 +35,7 @@ const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 // headquarter.script encodes the module grid (8 m) and quarter-turn in its slot ID.
 function mainSlot(slots?: FacilitySlot[]): number[] | null {
   if (!slots?.length) return identity;
-  const slot = slots.find(([, name]) => /^(?:landmarks\/)?hq\/modules\/hq_main\.module$/.test(name));
+  const slot = slots.find(([, name]) => /^(?:(?:base)?::\/)?(?:landmarks\/)?hq\/modules\/hq_main\.module$/.test(name));
   if (!slot) return null;
   const id = slot[0], angle = (Math.floor(id / 4) % 4) * Math.PI / 2;
   const cells = Math.floor(id / (4 * 4 * 20));
@@ -83,6 +83,7 @@ export function placedLandmarks(map: Pick<MapData, 'models' | 'instances' | 'fac
     result.push({
       ...p,
       ...pose,
+      ...(landmark.main && p.slots?.length && { hqSite: p }),
       ...(instance && { x: instance.x, y: instance.y, axes: instance.axes }),
       landmark,
       plan,

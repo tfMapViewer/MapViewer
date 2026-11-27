@@ -7,6 +7,7 @@ import { roadJunctions } from './road-junctions.ts';
 import type { JunctionPatch, RoadJunctionsResult } from './road-junctions.ts';
 import { buildTownAreas } from './town-areas.ts';
 import type { HouseTile, TownAreaTile } from './town-areas.ts';
+import { headquartersShape } from './headquarters.ts';
 import { landmarkConstruction, placedLandmarks } from './landmarks.ts';
 import { contourInterval, displayedInterval, drawContours, drawGrid } from './topography.ts';
 import type { ContourTile } from './topography.ts';
@@ -99,6 +100,8 @@ export interface MapPoint {
   level?: number;
   shape?: ParsedShape | null;
   shapeReady?: Promise<void>;
+  hqSite?: FacilityRecord;
+  hqWorldRadius?: number;
   savedName?: string;
   resourceKey?: string | null;
   missionKey?: string;
@@ -380,7 +383,20 @@ export function buildPoints(map: MapData, dictionary?: ResourceDictionary | null
     };
   });
   for (const lm of placedLandmarks(map)) {
-    points.push({ ...lm, name: lm.name || '' });
+    const point: MapPoint = { ...lm, name: lm.name || '' };
+    if (lm.hqSite) {
+      const site = lm.hqSite;
+      // Before art loads, bound the occupied 8 m grid by the largest module and its fence.
+      const [a, b, c, d] = site.axes;
+      let radius = 0;
+      for (const [id] of site.slots) {
+        const cell = Math.floor(id / 320);
+        const x = (cell % 200 - 100) * 8, y = (Math.floor(cell / 200) - 100) * 8;
+        radius = Math.max(radius, Math.hypot(site.x + a*x + c*y - lm.x, site.y + b*x + d*y - lm.y));
+      }
+      point.hqWorldRadius = radius + 64 * Math.hypot(...site.axes);
+    }
+    points.push(point);
   }
   const mission = missionEntities(map.packages);
   for (const p of points) {
@@ -646,7 +662,7 @@ export class MapView {
   }
 
   get landmarkArtReady(): Promise<void[]> {
-    return Promise.all(this.landmarks.filter(p => p.plan).map(p => loadLandmark(this, p)));
+    return Promise.all(this.landmarks.filter(p => p.plan || p.hqSite).map(p => loadLandmark(this, p)));
   }
 
   get mapArtReady(): Promise<(ParsedShape | null)[] | undefined> {
@@ -1106,7 +1122,12 @@ function loadInto(
 }
 
 function loadLandmark(view: MapView, point: MapPoint): Promise<void> {
-  return (point.shapeReady ??= loadShape(point.plan!.svg).then(shape => {
+  return (point.shapeReady ??= (async () => {
+    const assembled = point.hqSite && point.axes
+      ? await headquartersShape(point.hqSite, { x: point.x, y: point.y, axes: point.axes }).catch(() => null)
+      : null;
+    return assembled || (point.plan ? await loadShape(point.plan.svg) : null);
+  })().then(shape => {
     point.shape = shape;
     if (shape) view.redraw();
   }));
@@ -1218,10 +1239,11 @@ function renderWorld(
   }
   if (v.isEnabled('landmarks')) {
     for (const p of v.landmarks) {
-      if (!p.plan || !p.axes) continue;
+      if ((!p.plan && !p.hqSite) || !p.axes) continue;
       const [a, b, c, d] = p.axes;
-      const radius = p.plan.radius ?? Infinity;
-      const rx = radius * Math.hypot(a, c), ry = radius * Math.hypot(b, d);
+      const radius = p.shape?.radius ?? p.plan?.radius ?? Infinity;
+      const provisional = p.shape ? undefined : p.hqWorldRadius;
+      const rx = provisional ?? radius * Math.hypot(a, c), ry = provisional ?? radius * Math.hypot(b, d);
       if (p.x + rx < view[0] || p.x - rx > view[2] || p.y + ry < view[1] || p.y - ry > view[3]) continue;
       if (!p.shape) { void loadLandmark(v, p); continue; }
       ctx.save();

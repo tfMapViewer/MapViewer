@@ -111,3 +111,19 @@ test('model-only HQ keeps its main plan while model-only staged landmarks stay m
   assert.equal(opera.landmark.id, 'opera_house');
   assert.equal(opera.plan, undefined);
 });
+
+test('HQ assembly uses its construction frame even when the main slot is offset', async () => {
+  const pack = await import('../dist/node/viewer/generated/hq-layout.js');
+  const main = 6432000, dome = 6496096, roofFlag = 6432224;
+  const modules = [[main, 'hq_main'], [dome, 'hq_dome'], [roofFlag, 'hq_flag_roof_l']]
+    .map(([slot, name]) => [slot, '::/landmarks/hq/modules/' + name + '.module']);
+  const layout = pack.resolveLayout(modules, pack.modules, { models: pack.models });
+  for (const [id, y] of [[dome, 8], [roofFlag, -2]]) {
+    assert.deepEqual(layout.slots.find(slot => slot.id === id).install.slice(12, 15), [0, y, 15]);
+  }
+  const fac = { x: 10, y: 20, axes: [0, 1, -1, 0], path: 'landmarks/hq/headquarter.con',
+    slots: [[main + 320, modules[0][1]]] };
+  const [site] = placedLandmarks({ fac: [fac] });
+  assert.deepEqual([site.x, site.y], [10, 28]);
+  assert.equal(site.hqSite, fac);
+});

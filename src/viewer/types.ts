@@ -1,4 +1,4 @@
-import type { FacilitySlot, PlotRing, PlotSurfaceId } from '../shared/types.ts';
+import type { FacilityRecord, FacilitySlot, PlotRing, PlotSurfaceId } from '../shared/types.ts';
 
 export type LocaleCode =
   | 'zh_CN'
@@ -47,6 +47,7 @@ export interface LandmarkDefinition {
 }
 
 export interface PlacedLandmark {
+  hqSite?: FacilityRecord;
   path: string;
   x: number;
   y: number;
