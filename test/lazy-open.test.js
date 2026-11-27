@@ -311,6 +311,63 @@ test('synchronous Worker constructor or postMessage failure surfaces actionable 
   }
 });
 
+test('rapid replacements coalesce main-thread temp sweeps and recover from sweep errors', { skip: skipReason }, async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      window.workerCount = 0;
+      window.sweeps = [];
+      window.failNextSweep = false;
+      window.lastWorker = null;
+      window.Worker = class {
+        constructor() { window.workerCount++; window.lastWorker = this; }
+        postMessage() {}
+        terminate() {}
+      };
+      navigator.locks.request = (_name, cb) => cb();
+      navigator.storage.getDirectory = async () => ({
+        async getDirectoryHandle() {
+          return {
+            async *keys() {
+              await new Promise((resolve, reject) => window.sweeps.push({ resolve, reject }));
+            },
+            async removeEntry() {},
+          };
+        },
+      });
+    });
+    page.on('dialog', dialog => dialog.accept());
+    await page.goto(base);
+    await page.setInputFiles('#file', fakeSave('1.sav'));
+    await page.setInputFiles('#file', fakeSave('2.sav'));
+    await page.waitForFunction(() => window.sweeps.length === 1);
+    await page.setInputFiles('#file', fakeSave('3.sav'));
+    await page.setInputFiles('#file', fakeSave('4.sav'));
+    await page.waitForTimeout(350);
+    assert.equal(await page.evaluate(() => window.sweeps.length), 1);
+    assert.equal(await page.evaluate(() => window.workerCount), 4);
+    // Even if the active sweep throws, retries and the queued resweep must still run.
+    await page.evaluate(() => window.sweeps[0].reject(new Error('storage busy')));
+    await page.waitForFunction(() => window.sweeps.length === 2);
+    await page.evaluate(() => window.sweeps[1].resolve());
+    await page.waitForFunction(() => window.sweeps.length === 3);
+    await page.evaluate(() => window.sweeps[2].resolve());
+    await page.waitForTimeout(350);
+    assert.equal(await page.evaluate(() => window.sweeps.length), 3);
+    // Single terminal error with needsSweep retries after a transient sweep failure.
+    await page.evaluate(() => window.lastWorker.onmessage({ data: { type: 'error', error: 'boom', needsSweep: true } }));
+    await page.waitForFunction(() => window.sweeps.length === 4);
+    await page.evaluate(() => window.sweeps[3].reject(new Error('transient error')));
+    await page.waitForFunction(() => window.sweeps.length === 5);
+    await page.evaluate(() => window.sweeps[4].resolve());
+    await page.waitForTimeout(350);
+    assert.equal(await page.evaluate(() => window.sweeps.length), 5);
+    assert.equal(await page.evaluate(() => window.workerCount), 4);
+    assert.equal(await page.evaluate(() => '__tf3Bench' in window), false);
+  } finally { await context.close(); }
+});
+
 test('home save instructions and community navigation work without JavaScript', { skip: skipReason }, async () => {
   const context = await browser.newContext({ javaScriptEnabled: false });
   const db = new DatabaseSync(join(dir, 'app.db'));

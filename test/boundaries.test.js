@@ -199,12 +199,15 @@ test('module import graph enforces parser / shared contract / viewer / client ad
 
   // 4. src/client: entry shell connects viewer and save-loader only lazily; only save-loader spawns the parser worker
   {
+    const tempDeps = collectDependencies(join(ROOT, 'src/parser/opfs-temp.ts')).deps.filter(d => d.kind !== 'type');
+    assert.deepEqual(tempDeps, [], 'src/parser/opfs-temp.ts must stay dependency-free for main-thread cleanup');
     for (const file of listFiles(join(ROOT, 'src/client'))) {
       for (const dep of collectDependencies(file).deps) {
         if (dep.kind === 'type') continue;
         if (/^src\/(parser|vendor)\//.test(dep.target)) {
-          assert.ok(relative(ROOT, file) === 'src/client/save-loader.ts' &&
-            dep.kind === 'worker' && dep.target === 'src/parser/worker.ts',
+          const isWorker = dep.kind === 'worker' && dep.target === 'src/parser/worker.ts';
+          const isTempCleanup = dep.kind === 'runtime-static' && dep.target === 'src/parser/opfs-temp.ts';
+          assert.ok(relative(ROOT, file) === 'src/client/save-loader.ts' && (isWorker || isTempCleanup),
             `Unexpected engine dependency in ${file}: ${dep.spec}`);
         }
       }
@@ -308,6 +311,22 @@ function builtClientGraph() {
 
   return { graph, entryRel, reachable, saveLoaderChunk, workerChunk };
 }
+
+test('browser build keeps benchmark diagnostics lazy and free of localStorage switches', () => {
+  const { graph, entryRel, reachable, saveLoaderChunk, workerChunk } = builtClientGraph();
+  const staticFromApp = new Set([
+    ...reachable(entryRel, ['runtime-static']),
+    ...reachable(saveLoaderChunk, ['runtime-static']),
+    ...reachable(workerChunk, ['runtime-static']),
+  ]);
+  for (const file of listFiles(join(ROOT, 'dist/client/bundle'), /\.js$/)) {
+    const code = readFileSync(file, 'utf8');
+    assert.doesNotMatch(code, /tf3\.experiment/, `${file} must not expose localStorage experiment switches`);
+    if (staticFromApp.has(relative(ROOT, file).replaceAll('\\', '/'))) {
+      assert.doesNotMatch(code, /fieldDigests|bench\.sav/, `${file} must keep benchmark digest code in its lazy chunk`);
+    }
+  }
+});
 
 test('built client bundle static/dynamic dependency graph isolates viewer from save engine', () => {
   const { graph, entryRel, reachable, saveLoaderChunk, workerChunk } = builtClientGraph();

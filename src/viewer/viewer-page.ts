@@ -408,19 +408,17 @@ export function createViewerController(host: ViewerHost): ViewerController {
   function startPreview(input: SaveInput, name: string, options?: { confirmed?: boolean }): void {
     if (!options?.confirmed && !confirmReplaceLocal()) return;
     let cancelTarget: CancelTarget | null = null;
-    if (/\.zip$/i.test(name)) {
-      if (location.pathname === '/local' && local?.choices) cancelTarget = local.cancelTarget;
-      else {
-        const preview = local?.map && !local.published ? local : null;
-        const here = location.pathname + location.search + location.hash;
-        rememberLocalView();
-        cancelTarget = {
-          back: location.pathname !== '/local',
-          path: location.pathname === '/local' && !preview ? '/' : here,
-          entry: history.state,
-          preview,
-        };
-      }
+    if (location.pathname === '/local' && local?.cancelTarget) cancelTarget = local.cancelTarget;
+    else {
+      const preview = local?.map && !local.published ? local : null;
+      const here = location.pathname + location.search + location.hash;
+      rememberLocalView();
+      cancelTarget = {
+        back: location.pathname !== '/local',
+        path: location.pathname === '/local' && !preview ? '/' : here,
+        entry: history.state,
+        preview,
+      };
     }
     window.removeEventListener('beforeunload', warnBeforeUnload);
     activeLoad?.cancel();
@@ -448,12 +446,14 @@ export function createViewerController(host: ViewerHost): ViewerController {
         local.cancelTarget = null;
         window.removeEventListener('beforeunload', warnBeforeUnload);
       }
-      if (location.pathname === '/local') overlay(local.name, text, fraction, error);
+      if (location.pathname === '/local') {
+        overlay(local.name, text, fraction, error);
+        $('#ov-cancel').hidden = !local.cancelTarget;
+      }
     };
     const task: SaveLoadTask = host.openSave(input, {
       onSourceName(sourceName: string) {
         if (activeLoad !== task || local !== session) return;
-        local.cancelTarget = null;
         local.name = sourceName;
         if (location.pathname === '/local') renderLocal();
       },
@@ -482,6 +482,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
         if (!remote) openedLocalSave(local.map.sourceSha256);
         local.snapshot = snapshot;
         if (location.pathname === '/local') {
+          $('#ov-cancel').hidden = true;
           void dictionaryReady.then(() => {
             if (location.pathname === '/local') renderLocal();
           });
@@ -599,6 +600,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       view.map = null;
       view.draw();
       overlay(local.name, ...local.status);
+      $('#ov-cancel').hidden = !local.cancelTarget;
       if (local.choices) {
         const picker = $<HTMLSelectElement>('#ov-choices');
         picker.replaceChildren(new Option('选择存档…', ''), ...local.choices.map((name, i) => new Option(name, String(i))));
@@ -819,14 +821,14 @@ export function createViewerController(host: ViewerHost): ViewerController {
     const index = Number(el.value);
     local.name = local.choices[index];
     local.choices = null;
-    local.cancelTarget = null;
+    local.status = ['正在解压所选存档', null];
     if (!local.remote) window.addEventListener('beforeunload', warnBeforeUnload);
-    $('#ov-cancel').hidden = true;
     activeLoad.choose(index);
-    el.hidden = true;
+    overlay(local.name, ...local.status);
+    $('#ov-cancel').hidden = !local.cancelTarget;
   };
   $('#ov-cancel').onclick = () => {
-    if (!local?.choices) return;
+    if (!local?.cancelTarget || !activeLoad) return;
     const target = local.cancelTarget;
     activeLoad?.cancel(); activeLoad = null;
     window.removeEventListener('beforeunload', warnBeforeUnload);

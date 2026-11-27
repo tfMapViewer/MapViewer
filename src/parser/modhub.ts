@@ -26,17 +26,26 @@ export async function saveFromArchive(
     if (!entry || entry.encrypted) throw new SaveError('无法打开所选存档，文件可能已加密。');
     if (entry.uncompressedSize > MAX_SAVE) throw new SaveError('所选存档超过 2 GiB。');
     progress('正在解压所选存档', null);
-    const chunks: Uint8Array<ArrayBuffer>[] = [];
     let total = 0;
-    await entry.getData(new WritableStream<Uint8Array>({ write(chunk) {
-      total += chunk.length;
-      if (total > MAX_SAVE || total > entry.uncompressedSize) throw new SaveError('存档包的文件大小不符。');
-      const copy = new Uint8Array(chunk.byteLength);
-      copy.set(chunk);
-      chunks.push(copy);
-    } }), { checkSignature: true });
-    if (total !== entry.uncompressedSize) throw new SaveError('存档包内容不完整。');
-    return new File(chunks, lastPart(entry.filename));
+    // Let the browser own the Blob backing as chunks arrive. Keeping every member chunk in a
+    // JS array until File construction duplicates large .sav members in the worker heap.
+    const stream = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        total += chunk.length;
+        if (total > MAX_SAVE || total > entry.uncompressedSize) throw new SaveError('存档包的文件大小不符。');
+        controller.enqueue(chunk.slice());
+      },
+    });
+    const writer = entry.getData(stream.writable, { checkSignature: true });
+    const body = new Response(stream.readable).blob();
+    try {
+      const [, blob] = await Promise.all([writer, body]);
+      if (total !== entry.uncompressedSize) throw new SaveError('存档包内容不完整。');
+      return new File([blob], lastPart(entry.filename));
+    } catch (err) {
+      await stream.writable.abort(err).catch(() => {});
+      throw err;
+    }
   } catch (err: unknown) {
     if (err instanceof SaveError) throw err;
     if (err instanceof Error && err.message === ERR_INVALID_CRC32) {

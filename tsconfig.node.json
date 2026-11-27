@@ -25,6 +25,7 @@
   "exclude": [
     "**/*.d.ts",
     "src/parser/worker.ts",
+    "src/parser/worker-benchmark.ts",
     "src/client/**/*",
     "src/viewer/viewer-page.ts"
   ]

@@ -9,6 +9,9 @@ import { industryType } from '../shared/industry.ts';
 // Reads a Transport Fever 3 save into map data. Runs in a browser worker and in Node.
 // Format notes: tf3-experiments/{fever_extract,town_places,parcels,tf3save}.py.
 import fzstd from '../vendor/fzstd.js';
+import { indexWrittenPages, type SavePageIndex } from './scan-index.ts';
+import { memoryStore, PAGE, StoreError } from './raw-store.ts';
+import type { RawStore } from './raw-store.ts';
 import { sha256, bytesToHex } from '../vendor/noble-sha256.js';
 import type {
   CityRecord,
@@ -28,10 +31,31 @@ import type {
 } from '../shared/types.ts';
 
 export { SUPPORTED_VERSIONS };
-const PAGE = 1 << 22, MAX_SIZE = 2 ** 31, SLOT = 0x3fffffff, FREE = 0xffffffff;
+const GRID_SCALE = '\xcd\xcc\x4c\x3d', TILE_COUNT = '\x81\x10\0\0';
+export const SCAN_ANCHORS = [GRID_SCALE, TILE_COUNT, '.street', '.con', 'no name'] as const;
+type ScanAnchor = typeof SCAN_ANCHORS[number];
+const MAX_SIZE = 2 ** 31, SLOT = 0x3fffffff, FREE = 0xffffffff;
+const MAX_ENTITY_COMPONENTS = 300;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 export class SaveError extends Error {}
+export class RawSizeError extends SaveError {
+  readonly limit: number;
+  constructor(limit: number) {
+    super('存档解压后超过读取上限');
+    this.limit = limit;
+  }
+}
+const invalidLua = Symbol('invalid Lua record');
+
+export interface PagedParseOptions extends ParseOptions {
+  /** Where decompressed bytes are kept. Defaults to resident memory pages. */
+  store?: RawStore;
+  /** Optionally migrate resident pages after an input chunk expands past the threshold. */
+  spill?: { threshold: number; open(): Promise<RawStore | undefined>; discard?(): Promise<void>; maxRawBytes: number };
+  /** Reports large transient allocations that remain outside the page store. */
+  onAllocation?: (label: string, bytes: number) => void;
+}
 
 interface ParsedEdgeRecord {
   end: number;
@@ -76,67 +100,158 @@ interface GroundPlotOwner extends GroundOwner {
 type LuaValue = string | number | null;
 type BuildingRecord = [town: number, parcels: number[], home: number];
 
-// source: { size, read(offset, length) -> Promise<Uint8Array> }
-export async function parseSave(
+async function decompressSave(
   source: SaveReader,
-  progress: ParseProgressCallback = () => {},
-  { maxRawBytes = MAX_SIZE }: ParseOptions = {},
-): Promise<ParsedMap> {
-  const pages: Uint8Array[] = [];
-  let size = 0;
-  function append(src: Uint8Array): void {
-    if (size + src.length > maxRawBytes) {
-      throw new SaveError(maxRawBytes === MAX_SIZE ? '解压后超过 2 GiB，无法在浏览器中读取' : '存档解压后超过读取上限');
-    }
-    for (let i = 0; i < src.length;) {
-      const page = Math.floor(size / PAGE), offset = size % PAGE;
-      if (!pages[page]) pages[page] = new Uint8Array(PAGE);
-      const n = Math.min(src.length - i, PAGE - offset);
-      pages[page].set(src.subarray(i, i + n), offset);
-      i += n; size += n;
-    }
-  }
+  progress: ParseProgressCallback,
+  { maxRawBytes = MAX_SIZE, store = memoryStore(), spill }: PagedParseOptions,
+): Promise<{ store: RawStore; scanIndex: SavePageIndex<ScanAnchor> | undefined; sourceSha256: string }> {
   if (source.size < 64) throw new SaveError('文件太小，不是《狂热运输3》存档');
   const head = await source.read(0, 4), sig = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, true);
   const compressed = sig === 0xfd2fb528;
   if (!compressed && sig !== 0x2a2a6674) throw new SaveError('请选择有效的《狂热运输3》存档（.sav）。');
-  const dec = compressed ? new fzstd.Decompress(append) : null;
-  const sourceHash = sha256.create();
-  const STEP = 1 << 20;
-  try {
-    for (let i = 0; i < source.size; i += STEP) {
-      const a = await source.read(i, Math.min(STEP, source.size - i));
-      sourceHash.update(a); // Original .sav bytes, before decompression.
-      if (dec) dec.push(a, i + STEP >= source.size); else append(a);
-      if (i % (STEP * 8) === 0) progress('正在解压 ' + Math.round(i / source.size * 100) + '%', 0.45 * i / source.size);
+
+  // fzstd calls back synchronously, potentially many times per push. Stop inside
+  // that callback, before storing output past the threshold. After awaiting OPFS,
+  // rebuild the decoder history from the immutable source, skipping the stored prefix.
+  const switchStore = Symbol('switch store');
+  let reported = -1;
+  let checkpoint: { end: number; hash: string } | undefined;
+  let scanIndex = indexWrittenPages(store, SCAN_ANCHORS);
+
+  async function decode(): Promise<string> {
+    let skip = store.size, chunkEnd = 0;
+    const hash = sha256.create(), step = 1 << 20;
+    const append = (output: Uint8Array): void => {
+      const skipped = Math.min(output.length, skip);
+      skip -= skipped;
+      const src = skipped ? output.subarray(skipped) : output;
+      if (!src.length) return;
+      if (spill && spill.threshold <= maxRawBytes && store.size + src.length > spill.threshold) {
+        store.append(src.subarray(0, spill.threshold - store.size));
+        checkpoint = { end: chunkEnd, hash: bytesToHex(hash.digest()) };
+        throw switchStore;
+      }
+      if (store.size + src.length > maxRawBytes) throw new RawSizeError(maxRawBytes);
+      store.append(src);
+    };
+    const decoder = compressed ? new fzstd.Decompress(append) : null;
+    for (let i = 0; i < source.size; i += step) {
+      const chunk = await source.read(i, Math.min(step, source.size - i));
+      chunkEnd = i + chunk.length;
+      hash.update(chunk);
+      if (checkpoint && chunkEnd === checkpoint.end) {
+        if (bytesToHex(hash.clone().digest()) !== checkpoint.hash) throw new SaveError('读取期间存档已改变，请重新选择文件。');
+        checkpoint = undefined;
+      }
+      if (decoder) {
+        try { decoder.push(chunk, i + step >= source.size); }
+        catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (err === switchStore || err instanceof SaveError || err instanceof StoreError || err instanceof RangeError || /memory|allocation/i.test(message)) throw err;
+          throw new SaveError('无法解压存档，文件可能已损坏或不完整。');
+        }
+      } else append(chunk);
+      if (i > reported && i % (step * 8) === 0) {
+        reported = i;
+        progress('正在解压 ' + Math.round(i / source.size * 100) + '%', 0.45 * i / source.size);
+      }
     }
-  } catch (err) {
-    if (err instanceof SaveError) throw err;
-    throw new SaveError('无法解压存档，文件可能已损坏或不完整。');
+    if (checkpoint || skip) throw new SaveError('读取期间存档已改变，请重新选择文件。');
+    return bytesToHex(hash.digest());
   }
 
-  const B = (i: number): number => pages[Math.floor(i / PAGE)]?.[i % PAGE] ?? 0;
-  const U = (i: number): number => B(i) + B(i + 1) * 256 + B(i + 2) * 65536 + B(i + 3) * 16777216;
+  let sourceSha256: string;
+  try { sourceSha256 = await decode(); }
+  catch (err) {
+    if (err !== switchStore || !spill) throw err;
+    const migration = spill;
+    spill = undefined;
+    let disk: RawStore | undefined;
+    try { disk = await migration.open(); }
+    catch (openErr) {
+      if (!(openErr instanceof Error && openErr.name === 'QuotaExceededError')) throw openErr;
+      await migration.discard?.();
+    }
+    if (disk) {
+      const diskIndex = indexWrittenPages(disk, SCAN_ANCHORS);
+      for (let p = 0; p < store.pageCount; p++) {
+        const prefix = store.page(p)!.subarray(0, Math.min(PAGE, store.size - p * PAGE));
+        try { disk.append(prefix); }
+        catch (writeErr) {
+          if (!(writeErr instanceof StoreError) || writeErr.operation !== 'write') throw writeErr;
+          await migration.discard?.();
+          disk = undefined;
+          break;
+        }
+      }
+      if (disk) {
+        store = disk;
+        scanIndex = diskIndex;
+        maxRawBytes = migration.maxRawBytes;
+        progress('存档较大，正在继续解压…', reported >= 0 ? 0.45 * reported / source.size : null);
+      }
+    }
+    sourceSha256 = await decode();
+  }
+  store.finish();
+  return { store, scanIndex, sourceSha256 };
+}
+
+// source: { size, read(offset, length) -> Promise<Uint8Array> }
+export async function parseSave(
+  source: SaveReader,
+  progress: ParseProgressCallback = () => {},
+  options: PagedParseOptions = {},
+): Promise<ParsedMap> {
+  const { onAllocation } = options;
+  const { store, scanIndex, sourceSha256 } = await decompressSave(source, progress, options);
+  const size = store.size;
+  const pageCount = store.pageCount;
+  // Sequential field reads share a page view. A word straddling two pages uses the byte path.
+  const pageAt = (p: number): Uint8Array | undefined => store.page(p);
+  let currentIndex = -1, current: Uint8Array | undefined;
+
+  let currentView: DataView | undefined;
+  function selectPage(p: number): void {
+    current = pageAt(p);
+    currentIndex = p;
+    currentView = current && new DataView(current.buffer, current.byteOffset, current.byteLength);
+  }
+  const B = (i: number): number => {
+    const p = Math.floor(i / PAGE);
+    if (p !== currentIndex) selectPage(p);
+    return current?.[i - p * PAGE] ?? 0;
+  };
+  const U = (i: number): number => {
+    const p = Math.floor(i / PAGE), offset = i - p * PAGE;
+    if (offset > PAGE - 4) return B(i) + B(i + 1) * 256 + B(i + 2) * 65536 + B(i + 3) * 16777216;
+    if (p !== currentIndex) selectPage(p);
+    return currentView?.getUint32(offset, true) ?? 0;
+  };
   const tmp = new DataView(new ArrayBuffer(8));
   const F = (i: number): number => { tmp.setUint32(0, U(i), true); return tmp.getFloat32(0, true); };
   function bytes(i: number, n: number): Uint8Array {
     const out = new Uint8Array(n);
     for (let k = 0; k < n;) {
-      const page = pages[Math.floor((i + k) / PAGE)], o = (i + k) % PAGE, m = Math.min(n - k, PAGE - o);
+      const page = pageAt(Math.floor((i + k) / PAGE)), o = (i + k) % PAGE, m = Math.min(n - k, PAGE - o);
       if (page) out.set(page.subarray(o, o + m), k);
       k += m;
     }
     return out;
   }
-  function* hits(first: number, from = 0, to = size): Generator<number> {
-    for (let p = Math.floor(from / PAGE); p < pages.length && p * PAGE < to; p++) {
-      const page = pages[p], base = p * PAGE;
+  function* hits(needle: number | ScanAnchor, from = 0, to = size): Generator<number> {
+    const first = typeof needle === 'number' ? needle : needle.charCodeAt(0);
+    for (let p = Math.floor(from / PAGE); p < pageCount && p * PAGE < to; p++) {
+      if (typeof needle === 'string' && scanIndex && !scanIndex.mayContain(p, needle)) continue;
+      const page = pageAt(p)!, base = p * PAGE;
       for (let k = page.indexOf(first, Math.max(0, from - base)); k >= 0 && base + k < to; k = page.indexOf(first, k + 1)) yield base + k;
     }
   }
   function* rhits(first: number, from: number, to: number): Generator<number> {
     for (let p = Math.floor((to - 1) / PAGE); p >= 0 && (p + 1) * PAGE > from; p--) {
-      const page = pages[p], base = p * PAGE;
+      const page = pageAt(p);
+      if (!page) continue;
+      const base = p * PAGE;
       for (let k = page.lastIndexOf(first, Math.min(PAGE - 1, to - 1 - base)); k >= 0 && base + k >= from; k = k ? page.lastIndexOf(first, k - 1) : -1) yield base + k;
     }
   }
@@ -154,7 +269,8 @@ export async function parseSave(
     const n = U(p);
     if (n > max || p + 4 + n > size) return null;
     let t: string;
-    try { t = utf8.decode(bytes(p + 4, n)); } catch { return null; }
+    const data = bytes(p + 4, n);
+    try { t = utf8.decode(data); } catch (err) { if (err instanceof TypeError) return null; throw err; }
     for (let i = 0; i < t.length; i++) if (t.charCodeAt(i) < 32 && !(multiline && '\t\r\n'.includes(t[i]))) return null;
     return [t, p + 4 + n];
   }
@@ -169,7 +285,7 @@ export async function parseSave(
   // Each row has five counted strings (ID, provider, reference, title, URL) and a version.
   function readPackages(): string[] | undefined {
     let pos: number;
-    try { pos = table(36); } catch { return undefined; }
+    try { pos = table(36); } catch (err) { if (err !== invalidLua) throw err; return undefined; }
     const count = U(pos), packages: string[] = [];
     if (pos + 4 > size || count > 4096) return undefined;
     pos += 4;
@@ -192,7 +308,7 @@ export async function parseSave(
 
   progress('正在读取地形', 0.5);
   const grids: { cols: number; rows: number; level: number }[] = [];
-  for (const pos of hits(0xcd)) {
+  for (const pos of hits(GRID_SCALE)) {
     const p = pos - 8;
     if (p < 12 || p + 24 > size || U(pos) !== 0x3d4ccccd || F(p) !== 4 || F(p + 4) !== 4) continue;
     const cols = U(p - 12), rows = U(p - 8), offset = F(p + 16), water = F(p + 20);
@@ -201,7 +317,7 @@ export async function parseSave(
     }
   }
   let terrain: TerrainData | undefined;
-  for (const q of hits(129)) {
+  for (const q of hits(TILE_COUNT)) {
     if (U(q) !== 4225 || U(q + 8454) !== 4225) continue;
     const n = U(q - 4), list = q - 32 - n * 12;
     if (!n || n > 65536 || q + n * 8454 > size) continue;
@@ -322,7 +438,7 @@ export async function parseSave(
     return { end: k + 4 + n, values, nodes: [U(p), U(p + 4)] };
   }
   let edgeRecords: ParsedEdgeRecord[] = [], skip = 0;
-  for (const o of hits(46)) {
+  for (const o of hits('.street')) {
     if (o < skip || !eq(o, '.street')) continue;
     const p = o + 7; let a = edge(p);
     if (!a || !edge(a.end)) continue;
@@ -337,16 +453,16 @@ export async function parseSave(
 
   progress('正在识别车站、机场和产业', 0.64);
   function table(p: number, depth = 0): number {
-    const n = U(p); if (depth > 30 || n > 10000) throw 0;
+    const n = U(p); if (depth > 30 || n > 10000) throw invalidLua;
     p += 4;
     for (let i = 0; i < n * 2; i++) {
       const tag = U(p); p += 4;
       if (tag === 0) continue;
       if (tag === 1) p++;
       else if (tag === 2) p += 8;
-      else if (tag === 3) { const l = U(p); if (l > 1000000) throw 0; p += 4 + l; }
+      else if (tag === 3) { const l = U(p); if (l > 1000000) throw invalidLua; p += 4 + l; }
       else if (tag === 4) p = table(p + 1, depth + 1);
-      else throw 0;
+      else throw invalidLua;
     }
     return p;
   }
@@ -357,7 +473,7 @@ export async function parseSave(
     if (tag === 2) { tmp.setUint32(0, U(v), true); tmp.setUint32(4, U(v + 4), true); return [tmp.getFloat64(0, true), v + 8]; }
     if (tag === 3) { const len = U(v); return [len < 512 ? str(v + 4, len) : null, v + 4 + len]; }
     if (tag === 4) return [null, table(v + 1)];
-    throw Error('无效模块');
+    throw invalidLua;
   }
   function fields(pos: number, callback: (key: LuaValue, val: number) => void): void {
     const count = U(pos); pos += 4;
@@ -401,7 +517,7 @@ export async function parseSave(
     }
     return { explicitBase, path: path.replace(/^(?:base::|::)?\/+/, ''), row: (scoped ? first : end) - 4 };
   }
-  for (const o of hits(46)) {
+  for (const o of hits('.con')) {
     if (!eq(o, '.con')) continue;
     // Placed building assets occupy slots in the same vector as .con rows.
     const suffix = eq(o + 4, '_asset') ? '.con_asset' : '.con';
@@ -418,7 +534,7 @@ export async function parseSave(
       if (isLandmarkConstruction(path) && ![0, 4, 16, 20, 32, 36].every(i => Number.isFinite(F(p + i)))) continue;
       const x = F(p + 48), y = F(p + 52);
       if (Number.isFinite(x) && Number.isFinite(y)) cons.push({ path, explicitBase, x, y, row, params: end, matrix: p });
-    } catch {}
+    } catch (err) { if (err !== invalidLua) throw err; }
   }
   function facility(c: ConstructionRecord, slots: FacilitySlot[]): FacilityRecord {
     const axes = [F(c.matrix), F(c.matrix + 4), F(c.matrix + 16), F(c.matrix + 20)];
@@ -432,7 +548,7 @@ export async function parseSave(
     if (!landmark && !/^(stations|warehouses|depots)\//.test(local) && !industryType(c.path)) continue;
     let slots: FacilitySlot[] = [];
     if (/^(stations\/(rail|air)|warehouses)\//.test(c.path)) {
-      try { slots = constructionModules(c.params, c.path.startsWith('warehouses/')); } catch {}
+      try { slots = constructionModules(c.params, c.path.startsWith('warehouses/')); } catch (err) { if (err !== invalidLua) throw err; }
     }
     const fac = facility(c, slots);
     c.fac = fac;
@@ -468,12 +584,14 @@ export async function parseSave(
     }
   }
   const names = ents && (namesTable(ents) || namesFromFacilities(ents, linked));
+  progress('正在读取建筑', 0.77);
+  const { buildings, models, instances, simplified } = readPlacedRecords(!!names);
   let located: CityRecord[] | null = null;
   const placed = linked ? linked.map(([c]) => c) : cons;
   if (!names) warnings.push('未能读取城市和设施名称');
   else {
     progress('正在定位城市', 0.8);
-    located = towns(ents, names);
+    located = towns(ents, names, buildings);
     progress('正在匹配设施名称', 0.93);
     if (linked) {
       for (const [c, e] of linked) {
@@ -486,19 +604,18 @@ export async function parseSave(
   if (linked && ents && constructions) constructionPlots(ents, placed, constructions.type);
   if (!located) warnings.push('未能从存档读取城市位置');
   const cities = located || [];
-  progress('正在读取建筑', 0.96);
   const fac: FacilityRecord[] = [], townBlocks: TownBlock[] = [];
   for (const c of placed) {
     if (c.fac) fac.push(c.fac);
     const block = townBlock(c);
     if (block) townBlocks.push(block);
   }
-  const { models, instances } = modelInstances();
+  if (simplified) warnings.push('建筑将以简化图形显示');
   const day = U(20), date = day > 2300000 && day < 2600000 ? julianDate(day) : null;
   progress('正在准备地图预览', .98);
   return {
     ...(packages && { packages }),
-    sourceSha256: bytesToHex(sourceHash.digest()),
+    sourceSha256,
     version,
     date,
     terrain: resolvedTerrain,
@@ -567,8 +684,8 @@ export async function parseSave(
     }
     // The first node of each row is a network node. Test the counted row
     // and header, rather than treating an isolated resource name as a placement.
-    for (let pi = 0; pi < pages.length; pi++) {
-      const pg = pages[pi], base = pi * PAGE, limit = Math.min(pg.length, size - base);
+    for (let pi = 0; pi < pageCount; pi++) {
+      const pg = pageAt(pi)!, base = pi * PAGE, limit = Math.min(pg.length, size - base);
       for (let i = 0; i < limit; i++) {
         if (!pg[i] || (i + 8 < limit && (pg[i + 1] || pg[i + 2] || pg[i + 3] || pg[i + 7]))) continue;
         const p = base + i;
@@ -747,7 +864,8 @@ export async function parseSave(
   // ---- placed models: the model table (str path, u64 index) near the start of the stream, then every
   // instance record "u32 index, float[16] world matrix". The matrix already composes construction, module slot
   // and the module's own placement, and only the variant the game picked is instanced.
-  function modelInstances(): { models: string[]; instances: ModelInstance[] } {
+  // Town buildings and model matrices can occur anywhere. Inspect both while the page is resident.
+  function readPlacedRecords(readBuildings: boolean) {
     const index = new Map<number, string>();
     const wanted = /^(?:(?:stations|depots|warehouses|infrastructure\/(?:bridge|tunnel|railroad_crossing)|assets\/waterway\/buoys)\/|assets\/stations\/street\/shelter_)/;
     const placedModel = (path: string) => wanted.test(localResourcePath(path)) || isLandmarkModel(path);
@@ -766,13 +884,16 @@ export async function parseSave(
         if (id < 1000000 && placedModel(path) && !index.has(id)) index.set(id, path);
       }
     }
-    if (!index.size) { warnings.push('建筑将以简化图形显示'); return { models: [], instances: [] }; }
+    const buildings: BuildingRecord[] = [];
+    let nextBuilding = 0;
     const used = new Map<string, number>(), out: ModelInstance[] = [], seen = new Set<string>();
     const x0 = resolvedTerrain.left - 2000, x1 = resolvedTerrain.left + resolvedTerrain.w * 8 + 2000;
     const y1 = resolvedTerrain.top + 2000, y0 = resolvedTerrain.top - resolvedTerrain.h * 8 - 2000;
     const zero = (i: number) => (U(i) & 0x7fffffff) === 0;
-    for (let pi = 0; pi < pages.length; pi++) {
-      const pg = pages[pi], base = pi * PAGE, end = Math.min(PAGE, size - base);
+    for (let pi = 0; pi < pageCount && (index.size || readBuildings); pi++) {
+      const pg = pageAt(pi)!, base = pi * PAGE, end = Math.min(PAGE, size - base);
+      if (readBuildings) nextBuilding = scanBuildingPage(pg, base, nextBuilding, buildings);
+      if (!index.size) continue;
       for (let k = pg.indexOf(0x3f); k >= 0 && k < end; k = pg.indexOf(0x3f, k + 1)) {
         if (k >= 3 ? (pg[k - 1] !== 0x80 || pg[k - 2] || pg[k - 3]) : U(base + k - 3) !== 0x3f800000) continue;
         const i = base + k - 67; // m[15] == 1.0 ends at i + 68
@@ -797,14 +918,14 @@ export async function parseSave(
         out.push(instance);
       }
     }
-    return { models: [...used.keys()], instances: out };
+    return { buildings, models: [...used.keys()], instances: out, simplified: !index.size };
   }
 
   // ---- entity table (town_places.find_entity_table / read_entities)
   function entityEnd(q: number): number {
     if (q + 4 > size) return -1;
     const k = U(q);
-    if (k === 0 || k > 300 || q + 4 + 8 * k > size) return -1;
+    if (k === 0 || k > MAX_ENTITY_COMPONENTS || q + 4 + 8 * k > size) return -1;
     const seen: number[] = [];
     for (let j = 0; j < k; j++) {
       const t = U(q + 4 + 8 * j);
@@ -812,6 +933,23 @@ export async function parseSave(
       seen.push(t);
     }
     return q + 4 + 8 * k;
+  }
+  // Every row already accepted by entityEnd has a 4-byte count and 8 bytes per
+  // component. Rule out false table ends locally before searching gigabytes backwards.
+  function hasEntityTail(end: number): boolean {
+    for (let row = 0; row < 3; row++) {
+      let previous = -1;
+      for (let k = 1; k <= MAX_ENTITY_COMPONENTS; k++) {
+        const q = end - 4 - k * 8;
+        if (q < 0) break;
+        if (U(q) !== k || entityEnd(q) !== end) continue;
+        if (previous >= 0) return true; // Ambiguous. Let the full validator decide.
+        previous = q;
+      }
+      if (previous < 0) return false;
+      end = previous;
+    }
+    return true;
   }
   function parsesTo(q: number, n: number, end: number): boolean {
     for (let i = 0; i < n; i++) { q = entityEnd(q); if (q < 0 || q > end) return false; }
@@ -825,11 +963,13 @@ export async function parseSave(
     }
     for (let h = found.length - 1; h >= 0; h--) {
       const end = found[h], n = U(end);
-      if (n < 1000 || n > 20000000) continue;
-      const from = Math.max(0, end - (4 + 8 * 300) * n);
+      if (n < 1000 || n > 20000000 || !hasEntityTail(end)) continue;
+      const from = Math.max(0, end - (4 + 8 * MAX_ENTITY_COMPONENTS) * n);
       for (const p of rhits(B(end), from, end)) {
         if (U(p) !== n || !parsesTo(p + 4, n, end)) continue;
-        const start = p + 4, region = bytes(start, end - start), dv = new DataView(region.buffer);
+        const start = p + 4;
+        onAllocation?.('entityTable', end - start + 4 * n);
+        const region = bytes(start, end - start), dv = new DataView(region.buffer);
         const offs = new Uint32Array(n);
         for (let i = 0, q = 0; i < n; i++) { offs[i] = q; q += 4 + 8 * dv.getUint32(q, true); }
         return {
@@ -876,7 +1016,7 @@ export async function parseSave(
   }
   function namesTable(ents: EntityTable): NamesLookup | null {
     let best: [number, number] | null = null, tries = 0;
-    for (const i of hits(110)) {
+    for (const i of hits('no name')) {
       if (!eq(i, 'no name') || U(i - 4) !== 7) continue;
       let p = i - 4, n = 0;
       for (let q: number; (q = strBefore(p)) >= 0;) { p = q; n++; }
@@ -1006,8 +1146,7 @@ export async function parseSave(
   }
 
   // ---- towns: retain parcel-centre positions where available, or use the entity's own world bounds.
-  function buildingRecords(): BuildingRecord[] {
-    const out: BuildingRecord[] = [];
+  function scanBuildingPage(pg: Uint8Array, base: number, next: number, out: BuildingRecord[]): number {
     const countOffset = version === 568 ? 16 : 17; // 568 has no byte flag before the parcel vector
     const ok8 = (b: number) => b >= 1 && b <= 4;
     function at(p: number): void {
@@ -1020,24 +1159,21 @@ export async function parseSave(
       const depth = U(q), height = F(q + 4), town = U(q + 8);
       if (depth >= 1 && depth <= 4 && height > 2 && height < 120 && town) out.push([town, parcels, a]);
     }
-    let next = 0;
-    for (let pi = 0; pi < pages.length; pi++) {
-      const pg = pages[pi], base = pi * PAGE, lim = Math.min(PAGE - 21, size - base - 21);
-      let i = Math.max(0, next - base);
-      for (; i <= lim; i++) {
-        if (pg[i + 9] || pg[i + 10] || pg[i + 11] || pg[i + countOffset + 1] || pg[i + countOffset + 2] || pg[i + countOffset + 3]) continue;
-        const l = pg[i + 8], f = pg[i + 16], c = pg[i + countOffset];
-        if (l < 1 || l > 4 || (countOffset === 17 && f > 1) || c < 1 || c > 4) continue;
-        at(base + i); i += 20;
-      }
-      for (; i < PAGE && base + i + 21 <= size; i++) {
-        const p = base + i;
-        if (B(p + 9) || B(p + 10) || B(p + 11) || B(p + countOffset + 1) || B(p + countOffset + 2) || B(p + countOffset + 3) || !ok8(B(p + 8)) || (countOffset === 17 && B(p + 16) > 1) || !ok8(B(p + countOffset))) continue;
-        at(p); i += 20;
-      }
-      next = base + i;
+    const lim = Math.min(PAGE - 21, size - base - 21);
+    let i = Math.max(0, next - base);
+    for (; i <= lim; i++) {
+      const l = pg[i + 8];
+      if (l < 1 || l > 4 || pg[i + 9] || pg[i + 10] || pg[i + 11] || pg[i + countOffset + 1] || pg[i + countOffset + 2] || pg[i + countOffset + 3]) continue;
+      const f = pg[i + 16], c = pg[i + countOffset];
+      if ((countOffset === 17 && f > 1) || c < 1 || c > 4) continue;
+      at(base + i); i += 20;
     }
-    return out;
+    for (; i < PAGE && base + i + 21 <= size; i++) {
+      const p = base + i;
+      if (B(p + 9) || B(p + 10) || B(p + 11) || B(p + countOffset + 1) || B(p + countOffset + 2) || B(p + countOffset + 3) || !ok8(B(p + 8)) || (countOffset === 17 && B(p + 16) > 1) || !ok8(B(p + countOffset))) continue;
+      at(p); i += 20;
+    }
+    return base + i;
   }
   function readParcels(): ParcelChain | null {
     for (const pos of hits(4)) {
@@ -1099,8 +1235,7 @@ export async function parseSave(
     }
     return null;
   }
-  function towns(ents: EntityTable, names: NamesLookup): CityRecord[] | null {
-    const blds = buildingRecords();
+  function towns(ents: EntityTable, names: NamesLookup, blds: BuildingRecord[]): CityRecord[] | null {
     const owners = new Set<number>();
     for (const [t] of blds) if (t < ents.n && ents.live(t) && ents.get(t, names.type) !== undefined) owners.add(t);
     let boxes: Map<number, [number, number]> | null | undefined = version === 568 || !owners.size ? townBoxes(ents, names) : undefined;

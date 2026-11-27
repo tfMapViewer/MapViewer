@@ -1,4 +1,7 @@
-import type { MapData, MapSnapshot, WorkerToMainMessage } from '../shared/types.ts';
+import { sweepTempFiles } from '../parser/opfs-temp.ts';
+import type { MapData, MapSnapshot, MainToWorkerMessage, WorkerToMainMessage } from '../shared/types.ts';
+
+type SaveBenchGlobal = { __tf3SaveBench?: unknown; __tf3Bench?: unknown };
 
 export type SaveInput = File | { modhubUrl?: string };
 
@@ -15,49 +18,66 @@ export interface SaveLoadTask {
   cancel(): void;
 }
 
+let sweeping = false, resweep = false;
+function scheduleTempSweep(): void {
+  resweep = true;
+  if (sweeping) return;
+  sweeping = true;
+  void (async () => {
+    try {
+      while (resweep) {
+        resweep = false;
+        for (const wait of [250, 250, 1000]) {
+          await new Promise(resolve => setTimeout(resolve, wait));
+          try { if (!await sweepTempFiles()) break; }
+          catch { /* Storage can become inaccessible temporarily or while shutting down. */ }
+        }
+      }
+    } finally { sweeping = false; }
+  })();
+}
+
 const WORKER_START_ERROR = '无法打开存档，请刷新页面重试，或使用最新版浏览器。';
 
 export function startSaveWorker(input: SaveInput, callbacks: SaveLoadCallbacks): SaveLoadTask {
   let active = true;
   let worker: Worker | null = null;
-  const stop = (): void => {
+  const stop = (sweep = false): void => {
     if (!active) return;
     active = false;
     worker?.terminate();
     worker = null;
+    if (sweep) scheduleTempSweep();
   };
   // Return the task before reporting startup errors so callers can track or cancel it.
   const fail = (): void => {
     if (!active) return;
-    stop();
+    stop(true);
     callbacks.onError(WORKER_START_ERROR);
   };
 
   try {
     worker = new Worker(new URL('../parser/worker.ts', import.meta.url), { type: 'module' });
-    worker.onmessage = ({ data }: MessageEvent<WorkerToMainMessage>) => {
+    worker.onmessage = ({ data }: MessageEvent<WorkerToMainMessage | { bench: unknown }>) => {
       if (!active) return;
-      if ('sourceName' in data) {
-        callbacks.onSourceName(data.sourceName);
+      if ('bench' in data) {
+        if ((globalThis as SaveBenchGlobal).__tf3SaveBench) (globalThis as SaveBenchGlobal).__tf3Bench = data.bench;
         return;
       }
-      if ('choices' in data) {
-        callbacks.onChoices(data.choices);
-        return;
+      switch (data.type) {
+        case 'source': callbacks.onSourceName(data.name); break;
+        case 'choices': callbacks.onChoices(data.names); break;
+        case 'progress': callbacks.onProgress(data.progress, data.fraction ?? null); break;
+        case 'error': stop(Boolean(data.needsSweep)); callbacks.onError(data.error); break;
+        case 'result': stop(Boolean(data.needsSweep)); callbacks.onResult(data.result, data.snapshot); break;
       }
-      if ('progress' in data) {
-        callbacks.onProgress(data.progress, data.fraction ?? null);
-        return;
-      }
-      stop();
-      if ('error' in data) {
-        callbacks.onError(data.error);
-        return;
-      }
-      callbacks.onResult(data.result, data.snapshot);
     };
     worker.onerror = fail;
-    worker.postMessage(input);
+    worker.onmessageerror = fail;
+    if (!(input instanceof File)) throw new Error('File required');
+    const experiment = (globalThis as SaveBenchGlobal).__tf3SaveBench;
+    const request: MainToWorkerMessage = experiment ? { type: 'parse', file: input, experiment } : { type: 'parse', file: input };
+    worker.postMessage(request);
   } catch {
     queueMicrotask(fail);
   }
@@ -66,11 +86,11 @@ export function startSaveWorker(input: SaveInput, callbacks: SaveLoadCallbacks):
     choose(index: number): void {
       if (!active || !worker) return;
       try {
-        worker.postMessage({ index });
+        worker.postMessage({ type: 'choose', index } satisfies MainToWorkerMessage);
       } catch {
         queueMicrotask(fail);
       }
     },
-    cancel: stop,
+    cancel: () => stop(true),
   };
 }

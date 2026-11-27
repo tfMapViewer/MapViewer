@@ -225,10 +225,12 @@ export interface LeaderboardResponse {
 }
 
 export type WorkerToMainMessage =
-  | { sourceName: string }
-  | { choices: string[] }
-  | { progress: string; fraction?: number | null }
-  | { result: ParsedMap; snapshot?: MapSnapshot }
-  | { error: string };
+  | { type: 'source'; name: string }
+  | { type: 'choices'; names: string[] }
+  | { type: 'progress'; progress: string; fraction?: number | null }
+  | { type: 'result'; result: ParsedMap; snapshot?: MapSnapshot; needsSweep?: boolean }
+  | { type: 'error'; error: string; needsSweep?: boolean };
 
-export type MainToWorkerMessage = File | { index: number };
+export type MainToWorkerMessage =
+  | { type: 'parse'; file: File; experiment?: unknown }
+  | { type: 'choose'; index: number };

@@ -28,8 +28,7 @@ data/
 /docs/modio-compatibility-2026-11-25.md
 /docs/official-save-compatibility.md
 /docs/save-compatibility.md
-/bench/opfs-paged/*.md
-/bench/opfs-paged/*.jsonl
+/bench/opfs-paged/
 *.db
 *.db-wal
 *.db-shm
