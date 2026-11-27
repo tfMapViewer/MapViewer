@@ -464,6 +464,23 @@ test('middle drag rotates the local preview and releases outside the canvas', { 
     await page.mouse.move(x, y);
     assert.deepEqual(await camera(), rotated);
     assert.equal(await page.evaluate(() => window.rotationPicks), 0);
+    await page.evaluate(() => {
+      document.addEventListener('contextmenu', e => { window.menuPrevented = e.defaultPrevented; }, { once: true });
+    });
+    await page.mouse.click(x, y, { button: 'right' });
+    assert.equal(await page.evaluate(() => window.menuPrevented), true);
+    assert.equal(await page.evaluate(() => window.rotationPicks), 0);
+    await page.mouse.down({ button: 'right' });
+    await page.mouse.move(x - 40, y - 20);
+    await page.mouse.up({ button: 'right' });
+    const right = await camera();
+    assert.notEqual(right[0], rotated[0]);
+    assert.deepEqual(right.slice(2), rotated.slice(2));
+    await page.mouse.down({ button: 'left' });
+    await page.mouse.move(x, y);
+    const afterOppositeDrags = await camera();
+    assert.ok(Math.hypot(afterOppositeDrags[0] - rotated[0], afterOppositeDrags[1] - rotated[1]) < 1e-6);
+    await page.mouse.up({ button: 'left' });
     await page.mouse.down({ button: 'left' });
     await page.mouse.move(x + 40, y + 20);
     await page.mouse.up({ button: 'left' });

@@ -561,17 +561,19 @@ export class MapView {
     });
     const pointers = new Map<number, [number, number]>();
     let rotation: { pointer: number; x: number; angle: number } | null = null;
+    canvas.addEventListener('contextmenu', e => e.preventDefault());
     canvas.addEventListener('auxclick', e => { if (e.button === 1) e.preventDefault(); });
     canvas.addEventListener('pointerdown', e => {
       if (rotation) return;
-      if (e.button === 0 || e.button === 1) this.stopCameraMotion();
+      const rightPan = e.pointerType === 'mouse' && e.button === 2;
+      if (e.button === 0 || e.button === 1 || rightPan) this.stopCameraMotion();
       if (e.pointerType === 'mouse' && e.button === 1 && this.map && !pointers.size) {
         e.preventDefault();
         rotation = { pointer: e.pointerId, x: e.clientX, angle: this.angle };
         canvas.setPointerCapture(e.pointerId);
         return;
       }
-      if (e.button !== 0) return;
+      if (e.button !== 0 && !rightPan) return;
       pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
       canvas.setPointerCapture(e.pointerId);
       if (pointers.size === 1) this.drag = [e.clientX, e.clientY, this.cx, this.cy];
@@ -602,7 +604,7 @@ export class MapView {
     const up = (e: PointerEvent) => {
       if (rotation?.pointer === e.pointerId) { rotation = null; return; }
       if (!pointers.has(e.pointerId)) return;
-      if (this.drag && Math.hypot(e.clientX - this.drag[0], e.clientY - this.drag[1]) < 4 && this.map) {
+      if (e.button === 0 && this.drag && Math.hypot(e.clientX - this.drag[0], e.clientY - this.drag[1]) < 4 && this.map) {
         this.pick(e.offsetX, e.offsetY);
       }
       if (this.drag && (this.cx !== this.drag[2] || this.cy !== this.drag[3])) this.onCameraChange();
