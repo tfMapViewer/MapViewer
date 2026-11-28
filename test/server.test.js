@@ -1,6 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -295,6 +295,39 @@ test('HTML pagination reaches older listed maps and excludes link-only maps', as
   } finally {
     db.prepare("DELETE FROM maps WHERE id GLOB 'Page[0-9][0-9][0-9][0-9][0-9][0-9]'").run();
     db.close();
+  }
+});
+
+test('the parse worker has the same CSP in cached and uncached responses for every fetch destination', async () => {
+  const assets = await readdir(new URL('../dist/client/bundle/',import.meta.url));
+  const entry = assets.find(file => /^save-parser-worker-[\w-]+\.js$/.test(file));
+  assert.ok(entry);
+  const url = base+'/bundle/'+entry;
+  for (const order of [['worker','script',undefined],[undefined,'script','worker']]) {
+    let etag, policy;
+    for (const dest of order) {
+      const headers = dest ? {'Sec-Fetch-Dest': dest} : {};
+      const res = await fetch(url,{headers});
+      assert.equal(res.status,200);
+      assert.match(res.headers.get('cache-control'),/immutable/);
+      const current = res.headers.get('content-security-policy');
+      assert.match(current,/'wasm-unsafe-eval'/);
+      assert.doesNotMatch(current,/'unsafe-eval'/);
+      policy ??= current;
+      etag ??= res.headers.get('etag');
+      assert.equal(current,policy);
+      const cached = await fetch(url,{headers:{...headers,'If-None-Match':etag}});
+      assert.equal(cached.status,304);
+      assert.equal(cached.headers.get('content-security-policy'),policy);
+    }
+  }
+  const replayEntry = assets.find(file => /^routing-replay-worker-[\w-]+\.js$/.test(file));
+  assert.ok(replayEntry);
+  const replay = await fetch(base+'/bundle/'+replayEntry);
+  assert.match(replay.headers.get('content-security-policy'), /'wasm-unsafe-eval'/);
+  for (const path of ['/', '/bundle/'+assets.find(f=>f.startsWith('worker-benchmark-'))]) {
+    const res = await fetch(base+path);
+    assert.doesNotMatch(res.headers.get('content-security-policy'),/unsafe-eval/);
   }
 });
 

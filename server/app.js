@@ -221,7 +221,7 @@ export function createApp(options) {
     let map;
     try {
       const raw = gunzipSync(payload, { maxOutputLength: maxInflatedBytes });
-      map = await decodeMap(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+      map = await decodeMap(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), { verifyNetwork: true });
     } catch (err) {
       if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
         throw new HttpError(413, '解压后的地图超过 ' + Math.round(maxInflatedBytes / 1048576) + ' MB 发布上限');

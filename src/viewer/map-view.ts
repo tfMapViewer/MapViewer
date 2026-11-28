@@ -1,3 +1,4 @@
+import { prepareTransportSeams } from './transport-seam.ts';
 import { interpolateCamera, type CameraPose } from './camera-motion.ts';
 import { ui } from './site-language.ts';
 import { COVER_EDGE, encodeCover } from './map-cover.ts';
@@ -5,6 +6,24 @@ import { labelText, missionEntities, resourceKey } from './resource-names.ts';
 import { plotSurfaces } from './plot-surfaces.ts';
 import { industrialSurface } from '../shared/plot-surfaces.ts';
 import { localResourcePath } from '../shared/resource-id.ts';
+import {
+  contrastInk,
+  isOverviewFoldedLine,
+  resolveLegSegments,
+  stopPosition,
+} from './route-presentation.ts';
+import {
+  LINE_ARROW_MIN_ZOOM,
+  buildRouteLayout,
+  clusterFocusedStops,
+  maxParallelLinesForZoom,
+  pointToPolylineDistance,
+  projectOffsetPolyline,
+  sampleLineArrows,
+  uniqueStrokeColors,
+  vertexKey,
+} from './line-layout.ts';
+import type { CorridorArc, LineOverlapMode, RouteLayoutIndex, StationHub } from './line-layout.ts';
 import { roadJunctions } from './road-junctions.ts';
 import type { JunctionPatch, RoadJunctionsResult } from './road-junctions.ts';
 import { buildTownAreas } from './town-areas.ts';
@@ -67,6 +86,8 @@ import type {
   NetworkEdge,
   PlotRing,
   PlotSurfaceId,
+  RouteLine,
+  RouteStop,
   ShoreTile,
   TerrainBounds,
   TownBlock,
@@ -75,6 +96,31 @@ import type { LandmarkDefinition, LandmarkPlan, ResourceDictionary } from './typ
 
 export type MarkerDisplayMode = 'auto' | 'overview' | 'hidden';
 export type MapFraming = 'initial' | 'cover' | 'contain';
+export type { CorridorArc, LineOverlapMode, StationHub } from './line-layout.ts';
+
+export type LinePickResult =
+  | { kind: 'hub'; hub: StationHub; lines: RouteLine[]; x: number; y: number }
+  | { kind: 'lines'; lines: RouteLine[]; x: number; y: number };
+
+export interface LineHoverResult {
+  text: string;
+  sx: number;
+  sy: number;
+}
+
+export interface LineOverlayState {
+  active: boolean;
+  overlapMode: LineOverlapMode;
+  filteredLines: RouteLine[];
+  selectedLineId: number | null;
+  pinnedLineIds: Set<number>;
+  hoverLineId: number | null;
+  activeStopIndex: number | null;
+  stationFilterId: number | null;
+  dimMap: boolean;
+  foldLocalBus: boolean;
+  showHubCounts: boolean;
+}
 
 export interface MapPoint {
   x: number;
@@ -119,6 +165,8 @@ export interface MapViewOptions {
   markerModes: Record<string, MarkerDisplayMode>;
   industryFilter: () => string;
   onInfo: (point: MapPoint | null) => void;
+  onLinePick?: (hit: LinePickResult) => void;
+  onLineHover?: (hover: LineHoverResult | null) => void;
   onCameraChange: (reason?: 'animation' | 'resize') => void;
   onZoom: (zoom: number, interval: number) => void;
 }
@@ -207,6 +255,38 @@ interface IconHit {
   x: number;
   y: number;
   p: MapPoint;
+}
+
+interface HubNodeHit {
+  hub: StationHub;
+  lines: RouteLine[];
+  sx: number;
+  sy: number;
+  r: number;
+  bx: number;
+  by: number;
+  bw: number;
+  bh: number;
+  onFocused: boolean;
+  filtered: boolean;
+}
+
+interface FocusedStopBadge {
+  stopId: number;
+  name: string;
+  sx: number;
+  sy: number;
+  label: string;
+  isMulti: boolean;
+  isActive: boolean;
+  hw: number;
+  hh: number;
+}
+
+interface LineStrokeHit {
+  line: RouteLine;
+  pts: Float32Array;
+  width: number;
 }
 
 interface PinchState {
@@ -472,6 +552,8 @@ export class MapView {
   cv: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
   onInfo: (point: MapPoint | null) => void;
+  onLinePick: (hit: LinePickResult) => void;
+  onLineHover: (hover: LineHoverResult | null) => void;
   onZoom: (zoom: number, interval: number) => void;
   onCameraChange: (reason?: 'animation' | 'resize') => void;
   isEnabled: (layer: string) => boolean;
@@ -527,6 +609,24 @@ export class MapView {
   finishShore = false;
   labelHits: LabelHit[] = [];
   iconHits: IconHit[] = [];
+  hubHits: HubNodeHit[] = [];
+  stopBadges: FocusedStopBadge[] = [];
+  lineStrokeHits: LineStrokeHit[] = [];
+  lineState: LineOverlayState = {
+    active: false,
+    overlapMode: 'focus',
+    filteredLines: [],
+    selectedLineId: null,
+    pinnedLineIds: new Set(),
+    hoverLineId: null,
+    activeStopIndex: null,
+    stationFilterId: null,
+    dimMap: true,
+    foldLocalBus: true,
+    showHubCounts: false,
+  };
+  routeLayout: RouteLayoutIndex | null = null;
+  routeLayoutDirty = true;
   infraMarkersVisible = false;
   fallbacks = new WeakMap<FacilityRecord, { ops: FallbackOp[]; art: MapArt | null }>();
   redraw: () => void;
@@ -536,6 +636,8 @@ export class MapView {
     canvas: HTMLCanvasElement,
     {
       onInfo = () => {},
+      onLinePick = () => {},
+      onLineHover = () => {},
       onZoom = () => {},
       onCameraChange = () => {},
       isEnabled = () => true,
@@ -546,6 +648,8 @@ export class MapView {
     this.cv = canvas;
     this.ctx = canvas.getContext('2d')!;
     this.onInfo = onInfo;
+    this.onLinePick = onLinePick;
+    this.onLineHover = onLineHover;
     this.onZoom = onZoom;
     this.isEnabled = isEnabled;
     this.industryFilter = industryFilter;
@@ -587,7 +691,12 @@ export class MapView {
         this.setCamera(this.cx, this.cy, this.z, angle);
         return;
       }
-      if (!pointers.has(e.pointerId)) return;
+      if (!pointers.has(e.pointerId)) {
+        if (this.lineState.active && !this.drag && this.map) {
+          this.updateLineHover(e.offsetX, e.offsetY);
+        }
+        return;
+      }
       pointers.set(e.pointerId, [e.offsetX, e.offsetY]);
       if (pointers.size === 2 && this.pinch) {
         const now = this.pinchState(pointers);
@@ -595,12 +704,19 @@ export class MapView {
         this.pinch = now;
       } else if (this.drag) {
         const dx = e.clientX - this.drag[0], dy = e.clientY - this.drag[1];
-        if (dx || dy) this.framing = null;
+        if (dx || dy) {
+          this.framing = null;
+          this.onLineHover(null);
+        }
         const [wx, wy] = this.projectDelta(dx, dy);
         this.cx = this.drag[2] - wx / this.z;
         this.cy = this.drag[3] - wy / this.z;
         this.draw(true);
       }
+    });
+    canvas.addEventListener('pointerleave', () => {
+      this.cv.classList.remove('line-hit');
+      this.onLineHover(null);
     });
     const up = (e: PointerEvent) => {
       if (rotation?.pointer === e.pointerId) { rotation = null; return; }
@@ -651,10 +767,26 @@ export class MapView {
   }
 
   setMap(map: MapData): void {
+    prepareTransportSeams(map.routes, map.terrain);
     this.motion = null;
     loadIcons();
     this.angle = 0;
     this.map = map;
+    this.routeLayout = null;
+    this.routeLayoutDirty = true;
+    this.hubHits = [];
+    this.stopBadges = [];
+    this.lineStrokeHits = [];
+    this.lineState = {
+      ...this.lineState,
+      active: false,
+      filteredLines: map.routes?.lines ?? [],
+      selectedLineId: null,
+      pinnedLineIds: new Set(),
+      hoverLineId: null,
+      activeStopIndex: null,
+      stationFilterId: null,
+    };
     const airportEdges = map.edges.filter(e => e[9]);
     this.airLanes = indexAirLanes(airportEdges);
     this.points = buildPoints(map, this.dictionary);
@@ -886,8 +1018,135 @@ export class MapView {
     this.animateCamera({ cx: x, cy: y, z: zoom, angle: this.angle }, { duration: 550 });
   }
 
+  setLineState(partial: Partial<LineOverlayState>): void {
+    const prev = this.lineState;
+    const layoutChanged = partial.filteredLines !== undefined && partial.filteredLines !== prev.filteredLines;
+    const dimChanged =
+      (partial.active !== undefined && partial.active !== prev.active)
+      || (partial.dimMap !== undefined && partial.dimMap !== prev.dimMap);
+    this.lineState = { ...prev, ...partial };
+    if (layoutChanged) this.routeLayoutDirty = true;
+    if (dimChanged && this.panRaster) this.panRaster.valid = false;
+    if (!this.lineState.active) {
+      this.cv.classList.remove('line-hit');
+      this.onLineHover(null);
+    }
+    this.draw();
+  }
+
+  getRouteLayout(): RouteLayoutIndex {
+    if (!this.routeLayout || this.routeLayoutDirty) {
+      this.routeLayout = buildRouteLayout(this.lineState.filteredLines);
+      this.routeLayoutDirty = false;
+    }
+    return this.routeLayout;
+  }
+
+  worldToClient(wx: number, wy: number): [number, number] {
+    const { width, height } = this.bounds();
+    const [x, y] = this.projectDelta(wx - this.cx, wy - this.cy);
+    return [width / 2 + x * this.z, height / 2 + y * this.z];
+  }
+
+  focusLine(line: RouteLine, padLeftPx = 0, padBottomPx = 0): void {
+    let left = Infinity, right = -Infinity, top = -Infinity, bottom = Infinity;
+    for (const stop of line.stops) {
+      const pos = stopPosition(stop);
+      if (!pos) continue;
+      left = Math.min(left, pos[0]); right = Math.max(right, pos[0]);
+      bottom = Math.min(bottom, pos[1]); top = Math.max(top, pos[1]);
+    }
+    for (const leg of line.legs) {
+      for (const seg of resolveLegSegments(leg)) {
+        for (let j = 0; j < seg.xy.length; j += 2) {
+          const x = seg.xy[j], y = seg.xy[j + 1];
+          left = Math.min(left, x); right = Math.max(right, x);
+          bottom = Math.min(bottom, y); top = Math.max(top, y);
+        }
+      }
+    }
+    if (!Number.isFinite(left)) return;
+    const { width, height } = this.bounds();
+    if (!width || !height) return;
+    const usableW = Math.max(220, width - padLeftPx - 96);
+    const usableH = Math.max(200, height - padBottomPx - 120);
+    const span = orientedSize(right - left, top - bottom, this.angle);
+    const zoom = Math.min(.7, usableW / Math.max(120, span.width), usableH / Math.max(120, span.height));
+    const offsetX = padLeftPx ? -padLeftPx / (2 * zoom) : 0;
+    const offsetY = padBottomPx ? -padBottomPx / (2 * zoom) : 0;
+    const [dx, dy] = this.projectDelta(offsetX, -offsetY);
+    this.setCamera((left + right) / 2 + dx, (top + bottom) / 2 + dy, zoom);
+  }
+
+  focusStop(stop: RouteStop): void {
+    const pos = stopPosition(stop);
+    if (!pos) return;
+    this.setCamera(pos[0], pos[1], Math.max(this.z, .45));
+  }
+
+  private hitTestLineOverlay(ox: number, oy: number): LinePickResult | null {
+    const r = this.bounds();
+    const [dx, dy] = this.projectDelta(ox - r.width / 2, oy - r.height / 2);
+    const wx = this.cx + dx / this.z, wy = this.cy + dy / this.z;
+    for (const h of this.hubHits) {
+      const inPill = ox >= h.bx - 3 && ox <= h.bx + h.bw + 3 && oy >= h.by - 3 && oy <= h.by + h.bh + 3;
+      if (inPill || Math.hypot(ox - h.sx, oy - h.sy) <= h.r) {
+        return { kind: 'hub', hub: h.hub, lines: h.lines, x: h.hub.x, y: h.hub.y };
+      }
+    }
+    const lineHits: RouteLine[] = [];
+    const seen = new Set<number>();
+    for (let i = this.lineStrokeHits.length - 1; i >= 0; i--) {
+      const hit = this.lineStrokeHits[i];
+      if (seen.has(hit.line.id)) continue;
+      if (pointToPolylineDistance(ox, oy, hit.pts) <= Math.max(7, hit.width / 2)) {
+        seen.add(hit.line.id);
+        lineHits.push(hit.line);
+      }
+    }
+    if (lineHits.length) return { kind: 'lines', lines: lineHits, x: wx, y: wy };
+    return null;
+  }
+
+  private updateLineHover(ox: number, oy: number): void {
+    for (const s of this.stopBadges) {
+      if (Math.abs(ox - s.sx) <= s.hw + 3 && Math.abs(oy - s.sy) <= s.hh + 3) {
+        this.cv.classList.add('line-hit');
+        this.onLineHover({ text: ui(`第 ${s.label} 站 · ${s.name}`, `Stop ${s.label} · ${s.name}`), sx: ox, sy: oy });
+        return;
+      }
+    }
+    const hit = this.hitTestLineOverlay(ox, oy);
+    this.cv.classList.toggle('line-hit', Boolean(hit));
+    if (!hit) { this.onLineHover(null); return; }
+    if (hit.kind === 'hub') {
+      const n = hit.lines.length;
+      this.onLineHover({
+        text: ui(
+          `${hit.hub.name} · 经停 ${n} 条线路（点击反查）`,
+          `${hit.hub.name} · ${n} ${n === 1 ? 'line' : 'lines'} (click to inspect)`,
+        ),
+        sx: ox,
+        sy: oy,
+      });
+    } else {
+      const first = hit.lines[0].name || ui('未命名线路', 'Unnamed line');
+      const text = hit.lines.length > 1
+        ? ui(`${first} 等 ${hit.lines.length} 条共线（点击选择）`, `${first} + ${hit.lines.length - 1} more (click to choose)`)
+        : first;
+      this.onLineHover({ text, sx: ox, sy: oy });
+    }
+  }
+
   pick(ox: number, oy: number): void {
     if (!this.map) return;
+    if (this.lineState.active) {
+      const lineHit = this.hitTestLineOverlay(ox, oy);
+      if (lineHit) {
+        this.onLinePick(lineHit);
+        return;
+      }
+    }
     const r = this.bounds(), [dx, dy] = this.projectDelta(ox - r.width / 2, oy - r.height / 2);
     const x = this.cx + dx / this.z, y = this.cy + dy / this.z;
     let best: MapPoint | null = null, bd = Infinity;
@@ -1443,6 +1702,13 @@ function renderWorld(
     drawInfraParts(ctx, v, view, false, drawPlan);
   }
   ctx.restore();
+  if (v.lineState.active && v.lineState.dimMap) {
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, px, py);
+    ctx.fillStyle = 'rgba(14, 21, 24, 0.42)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
 }
 
 function drawNetwork(ctx: CanvasRenderingContext2D, v: MapView, index: EdgeIndex, inView: (b: Bounds4) => boolean): void {
@@ -1498,6 +1764,9 @@ function drawNetwork(ctx: CanvasRenderingContext2D, v: MapView, index: EdgeIndex
 function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: number, dpr: number, labels: boolean): void {
   v.iconHits = [];
   v.labelHits = [];
+  v.hubHits = [];
+  v.stopBadges = [];
+  v.lineStrokeHits = [];
   v.infraMarkersVisible = false;
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1508,7 +1777,14 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
   if (labels && v.isEnabled('grid')) {
     drawGrid(ctx, v.map!.terrain, z, ox, oy, W, H, annotations && labelOpacity(z) > 0, a, b);
   }
-  if (!annotations) { ctx.restore(); return; }
+  if (v.lineState.active) {
+    drawLinesOverlay(ctx, v, W, H, ox, oy, z, labels);
+  }
+  if (!annotations) {
+    if (labels && v.lineState.active) drawLineCallouts(ctx, v, W, H, ox, oy, z);
+    ctx.restore();
+    return;
+  }
   const styles = markerStyles(v, labels);
   if (styles.infra.icon) {
     ctx.globalAlpha = styles.infra.icon;
@@ -1557,14 +1833,444 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
   }
   const used = v.labelHits;
   placed.sort((a, b) => Number(!!b.p.city) - Number(!!a.p.city));
+  const dimmed = v.lineState.active && v.lineState.dimMap;
   for (const { x, y, p, alpha } of placed) {
     ctx.font = p.city ? 'bold 13px system-ui, "Microsoft YaHei", sans-serif' : '12px system-ui, "Microsoft YaHei", sans-serif';
     const width = ctx.measureText(p.name).width;
     if (used.some(q => Math.abs(q.y - y) < 14 && x < q.right && x + width > q.x)) continue;
     used.push({ x, y, right: x + width, p });
     ctx.globalAlpha = alpha;
-    ctx.lineWidth = 3; ctx.strokeStyle = '#f4f2e8'; ctx.fillStyle = p.city ? '#243c52' : '#37443b';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = dimmed ? 'rgba(14, 20, 23, 0.9)' : '#f4f2e8';
+    ctx.fillStyle = dimmed ? '#edf3f0' : (p.city ? '#243c52' : '#37443b');
     ctx.strokeText(p.name, x, y); ctx.fillText(p.name, x, y);
+  }
+  if (labels && v.lineState.active) {
+    drawLineCallouts(ctx, v, W, H, ox, oy, z);
+  }
+  ctx.restore();
+}
+
+function traceScreenPolyline(ctx: CanvasRenderingContext2D, pts: Float32Array): void {
+  ctx.beginPath();
+  ctx.moveTo(pts[0], pts[1]);
+  for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+}
+
+interface OverlayStrokeOp {
+  pts: Float32Array;
+  color: string;
+  colors?: string[];
+  width: number;
+  casingExtra: number;
+  alpha: number;
+}
+
+function flushOverlayStrokes(ctx: CanvasRenderingContext2D, ops: OverlayStrokeOp[]): void {
+  if (!ops.length) return;
+  ctx.save();
+  ctx.lineJoin = 'round';
+  // Pass 1: draw all outer dark casings first so adjacent arcs never paint a dark seam over a neighbour's core.
+  ctx.strokeStyle = 'rgba(14, 20, 23, 0.92)';
+  for (const op of ops) {
+    ctx.lineCap = op.alpha < .95 ? 'butt' : 'round';
+    ctx.globalAlpha = op.alpha;
+    ctx.lineWidth = op.width + op.casingExtra;
+    traceScreenPolyline(ctx, op.pts);
+    ctx.stroke();
+  }
+  // Pass 2: draw all coloured inner cores on top so connected segments fuse into one continuous ribbon.
+  for (const op of ops) {
+    ctx.globalAlpha = op.alpha;
+    ctx.lineWidth = op.width;
+    traceScreenPolyline(ctx, op.pts);
+    if (op.colors && op.colors.length >= 2) {
+      const k = op.colors.length;
+      const seg = k >= 4 ? 11 : 13;
+      ctx.lineCap = 'butt';
+      ctx.setLineDash([seg, seg * (k - 1)]);
+      for (let i = 0; i < k; i++) {
+        ctx.lineDashOffset = -i * seg;
+        ctx.strokeStyle = op.colors[i];
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.lineDashOffset = 0;
+    } else {
+      ctx.lineCap = op.alpha < .95 ? 'butt' : 'round';
+      ctx.strokeStyle = op.color;
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function drawLinesOverlay(
+  ctx: CanvasRenderingContext2D,
+  v: MapView,
+  W: number,
+  H: number,
+  ox: number,
+  oy: number,
+  z: number,
+  labels: boolean,
+): void {
+  const ls = v.lineState;
+  const layout = v.getRouteLayout();
+  const extent = orientedSize(W / z, H / z, v.angle);
+  const halfW = extent.width / 2 + 80 / z, halfH = extent.height / 2 + 80 / z;
+  const viewBounds: Bounds4 = [v.cx - halfW, v.cy - halfH, v.cx + halfW, v.cy + halfH];
+  const inView = (b: Bounds4) => b[2] >= viewBounds[0] && b[0] <= viewBounds[2] && b[3] >= viewBounds[1] && b[1] <= viewBounds[3];
+
+  const foldLocalNow = ls.foldLocalBus && z < Math.max(.14, v.openingZoom * 1.45);
+  const activeFocusIds = new Set<number>();
+  if (ls.selectedLineId !== null) activeFocusIds.add(ls.selectedLineId);
+  for (const id of ls.pinnedLineIds) activeFocusIds.add(id);
+  if (ls.hoverLineId !== null) activeFocusIds.add(ls.hoverLineId);
+  const highlightId = ls.hoverLineId ?? ls.selectedLineId;
+
+  const isLineShown = (line: RouteLine): boolean => {
+    if (!foldLocalNow) return true;
+    return !isOverviewFoldedLine(line) || activeFocusIds.has(line.id);
+  };
+
+  const baseStrokes: OverlayStrokeOp[] = [];
+  const hiStrokes: OverlayStrokeOp[] = [];
+  const queueLineStroke = (pts: Float32Array, line: RouteLine, width: number, alpha: number, hi: boolean): void => {
+    (hi ? hiStrokes : baseStrokes).push({
+      pts,
+      color: line.color,
+      width,
+      casingExtra: hi ? 1.8 : 1.4,
+      alpha,
+    });
+    v.lineStrokeHits.push({ line, pts, width: width + 8 });
+  };
+  const queueStripedStroke = (pts: Float32Array, lines: RouteLine[], width: number, alpha: number): void => {
+    const colors = uniqueStrokeColors(lines.map(l => l.color), 4);
+    baseStrokes.push({
+      pts,
+      color: colors[0] || lines[0].color,
+      colors: colors.length >= 2 ? colors : undefined,
+      width,
+      casingExtra: 1.4,
+      alpha,
+    });
+    for (const line of lines) {
+      v.lineStrokeHits.push({ line, pts, width: width + 8 });
+    }
+  };
+
+  const parallelAll = ls.overlapMode === 'parallel';
+  const overviewAll = !parallelAll && activeFocusIds.size === 0;
+  const maxParallel = maxParallelLinesForZoom(z);
+
+  interface PlannedArcStroke {
+    arc: CorridorArc;
+    line: RouteLine;
+    off: number;
+    width: number;
+    isHi: boolean;
+    alpha: number;
+    k0: string;
+    k1: string;
+  }
+  const planned: PlannedArcStroke[] = [];
+  const endpointPos = new Map<string, [number, number]>();
+  const mismatchedEndpoints = new Set<string>();
+  const [ra, rb] = v.basis;
+  const project = (wx: number, wy: number): [number, number] => [ox + (ra * wx + rb * wy) * z, oy + (rb * wx - ra * wy) * z];
+  const shiftedEnd = (x0: number, y0: number, x1: number, y1: number, off: number, atEnd: boolean): [number, number] => {
+    const [sx0, sy0] = project(x0, y0);
+    const [sx1, sy1] = project(x1, y1);
+    const bx = atEnd ? sx1 : sx0, by = atEnd ? sy1 : sy0;
+    if (!off) return [bx, by];
+    const dx = sx1 - sx0, dy = sy1 - sy0, d = Math.hypot(dx, dy) || 1;
+    return [bx + (-dy / d) * off, by + (dx / d) * off];
+  };
+  const registerEnd = (key: string, pt: [number, number]): void => {
+    const prev = endpointPos.get(key);
+    if (!prev) {
+      endpointPos.set(key, pt);
+    } else if (Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 1.0) {
+      mismatchedEndpoints.add(key);
+    }
+  };
+
+  for (const arc of layout.arcs) {
+    if (!inView(arc.bounds)) continue;
+    const drawn = (parallelAll || overviewAll)
+      ? arc.members.filter(m => isLineShown(m.line))
+      : arc.members.filter(m => activeFocusIds.has(m.line.id));
+    if (!drawn.length) continue;
+    const xy = arc.xy;
+    const len = xy.length;
+    if (len < 4) continue;
+    const v0 = vertexKey(xy[0], xy[1]);
+    const v1 = vertexKey(xy[len - 2], xy[len - 1]);
+
+    // Option C: overview/medium zoom (or very dense trunks) use 0-offset alternating colour stripes;
+    // close-up zoom fans up to `maxParallel` lines tightly side-by-side inside the rail bed.
+    if (drawn.length > maxParallel) {
+      const pts = projectOffsetPolyline(xy, ox, oy, z, 0, v.basis);
+      const hiMember = highlightId !== null ? drawn.find(m => m.line.id === highlightId) : undefined;
+      if (hiMember) {
+        const others = drawn.filter(m => m.line.id !== highlightId).map(m => m.line);
+        if (others.length) {
+          queueStripedStroke(pts, others, 2.2, parallelAll ? .45 : .78);
+        }
+        queueLineStroke(pts, hiMember.line, 3.0, 1, true);
+      } else {
+        const width = overviewAll ? 2.1 : 2.4;
+        const alpha = overviewAll ? .82 : (highlightId !== null ? (parallelAll ? .45 : .82) : 1);
+        queueStripedStroke(pts, drawn.map(m => m.line), width, alpha);
+      }
+      for (const m of drawn) {
+        const k0 = `${m.line.id}:${v0}`;
+        const k1 = `${m.line.id}:${v1}`;
+        registerEnd(k0, project(xy[0], xy[1]));
+        registerEnd(k1, project(xy[len - 2], xy[len - 1]));
+      }
+      continue;
+    }
+
+    const step = overviewAll ? 2.4 : 2.7;
+    for (let idx = 0; idx < drawn.length; idx++) {
+      const m = drawn[idx];
+      const off = drawn.length > 1 ? (idx - (drawn.length - 1) / 2) * step : 0;
+      const isHi = m.line.id === highlightId;
+      const width = isHi ? 3.0 : overviewAll ? 2.0 : 2.2;
+      const alpha = overviewAll ? .78 : (highlightId !== null && !isHi ? (parallelAll ? .45 : .82) : 1);
+      const k0 = `${m.line.id}:${v0}`;
+      const k1 = `${m.line.id}:${v1}`;
+      registerEnd(k0, shiftedEnd(xy[0], xy[1], xy[2], xy[3], off, false));
+      registerEnd(k1, shiftedEnd(xy[len - 4], xy[len - 3], xy[len - 2], xy[len - 1], off, true));
+      planned.push({ arc, line: m.line, off, width, isHi, alpha, k0, k1 });
+    }
+  }
+
+  for (const item of planned) {
+    const taperStart = item.off !== 0 && mismatchedEndpoints.has(item.k0);
+    const taperEnd = item.off !== 0 && mismatchedEndpoints.has(item.k1);
+    const pts = projectOffsetPolyline(
+      item.arc.xy,
+      ox,
+      oy,
+      z,
+      item.off,
+      v.basis,
+      taperStart || taperEnd ? { start: taperStart, end: taperEnd, px: 24 } : undefined,
+    );
+    queueLineStroke(pts, item.line, item.width, item.alpha, item.isHi);
+  }
+
+  flushOverlayStrokes(ctx, baseStrokes);
+  flushOverlayStrokes(ctx, hiStrokes);
+
+  // Dynamically clustered stop sequence badges (Option B capsules)
+  const badgeLineId = highlightId ?? (ls.pinnedLineIds.size === 1 ? [...ls.pinnedLineIds][0] : null);
+  const focused = badgeLineId !== null ? ls.filteredLines.find(l => l.id === badgeLineId) ?? v.map?.routes?.lines.find(l => l.id === badgeLineId) : undefined;
+  const stopBadgeById = new Map<number, FocusedStopBadge>();
+  if (focused) {
+    ctx.save();
+    const clusters = clusterFocusedStops(focused.stops, ox, oy, z, ls.activeStopIndex, { width: W, height: H, margin: 40 }, undefined, v.basis);
+    ctx.font = '800 10.5px system-ui, sans-serif';
+    for (const g of clusters) {
+      const isMulti = g.visits.length > 1;
+      const label = !isMulti
+        ? String(g.visits[0])
+        : g.visits.length <= 3
+          ? g.visits.join('·')
+          : `${g.visits[0]}·${g.visits[1]}…`;
+      const hw = isMulti
+        ? Math.max(15, Math.ceil(ctx.measureText(label).width / 2) + 7)
+        : (label.length >= 2 ? 10.5 : 9.5);
+      const hh = isMulti ? 9.5 : hw;
+      const name = focused.stops[g.indices[0]]?.name || ui('未命名站点', 'Unnamed stop');
+      const badge: FocusedStopBadge = { stopId: g.stopId, name, sx: g.sx, sy: g.sy, label, isMulti, isActive: g.isActive, hw, hh };
+      v.stopBadges.push(badge);
+      if (!stopBadgeById.has(g.stopId)) stopBadgeById.set(g.stopId, badge);
+    }
+    ctx.restore();
+  }
+
+  // Draw sleek directional chevrons directly on the focused line when zoomed in (hidden when zoomed out)
+  if (focused && z >= LINE_ARROW_MIN_ZOOM) {
+    const arrows = sampleLineArrows(
+      focused,
+      ox,
+      oy,
+      z,
+      { width: W, height: H },
+      undefined,
+      { stops: v.stopBadges, basis: v.basis },
+    );
+    if (arrows.length) {
+      const alpha = Math.min(1, (z - LINE_ARROW_MIN_ZOOM) / 0.25);
+      const ink = contrastInk(focused.color);
+      ctx.save();
+      ctx.globalAlpha = alpha * 0.94;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      for (const a of arrows) {
+        const tipX = a.sx + a.dx * 3.2;
+        const tipY = a.sy + a.dy * 3.2;
+        const backX = a.sx - a.dx * 2.2;
+        const backY = a.sy - a.dy * 2.2;
+        const px = -a.dy * 3.0;
+        const py = a.dx * 3.0;
+        ctx.moveTo(backX + px, backY + py);
+        ctx.lineTo(tipX, tipY);
+        ctx.lineTo(backX - px, backY - py);
+      }
+      if (ink === '#ffffff') {
+        ctx.strokeStyle = 'rgba(14, 20, 23, 0.55)';
+        ctx.lineWidth = 3.2;
+        ctx.stroke();
+      }
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 1.65;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Station hub ×N multiplier pills (Option C, default OFF; clickable for reverse station -> lines lookup)
+  if (labels && ls.showHubCounts) {
+    for (const hub of layout.hubs) {
+      const serving = hub.lines.filter(isLineShown);
+      const filtered = ls.stationFilterId === hub.id;
+      if (serving.length < 2 && !filtered) continue;
+      const stopBadge = stopBadgeById.get(hub.id);
+      const [sx, sy] = stopBadge ? [stopBadge.sx, stopBadge.sy] : project(hub.x, hub.y);
+      if (sx < -36 || sx > W + 36 || sy < -36 || sy > H + 36) continue;
+      const lines = serving.length ? serving : hub.lines;
+      const count = lines.length;
+      const bw = count >= 10 ? 29 : 24;
+      const bh = 15;
+      const bx = stopBadge ? sx + stopBadge.hw - 5 : sx + 5;
+      const by = stopBadge ? sy + stopBadge.hh - 6 : sy - 8;
+      v.hubHits.push({
+        hub,
+        lines,
+        sx,
+        sy,
+        r: stopBadge ? Math.max(12, stopBadge.hw + 2) : 10,
+        bx,
+        by,
+        bw,
+        bh,
+        onFocused: Boolean(stopBadge),
+        filtered,
+      });
+    }
+  }
+}
+
+function drawLineCallouts(
+  ctx: CanvasRenderingContext2D,
+  v: MapView,
+  _W: number,
+  _H: number,
+  _ox: number,
+  _oy: number,
+  _z: number,
+): void {
+  const ls = v.lineState;
+  ctx.save();
+  ctx.globalAlpha = 1;
+
+  const highlightId = ls.hoverLineId ?? ls.selectedLineId ?? (ls.pinnedLineIds.size === 1 ? [...ls.pinnedLineIds][0] : null);
+  const focused = highlightId !== null ? ls.filteredLines.find(l => l.id === highlightId) ?? v.map?.routes?.lines.find(l => l.id === highlightId) : undefined;
+
+  // Draw focused line stop sequence circles & multi-visit capsules (Option B) above labels
+  if (focused && v.stopBadges.length) {
+    ctx.save();
+    ctx.font = '800 10.5px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const multiInk = contrastInk(focused.color);
+    for (const s of v.stopBadges) {
+      if (s.isActive) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(129, 217, 184, 0.30)';
+        ctx.strokeStyle = '#81d9b8';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        if (s.isMulti) ctx.roundRect(s.sx - s.hw - 4, s.sy - s.hh - 4, (s.hw + 4) * 2, (s.hh + 4) * 2, s.hh + 4);
+        else ctx.arc(s.sx, s.sy, s.hw + 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (s.isMulti) {
+        ctx.beginPath();
+        ctx.roundRect(s.sx - s.hw, s.sy - s.hh, s.hw * 2, s.hh * 2, s.hh);
+        ctx.strokeStyle = 'rgba(14, 20, 23, 0.85)';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        ctx.fillStyle = focused.color;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.8;
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = multiInk;
+        ctx.fillText(s.label, s.sx, s.sy + .5);
+      } else {
+        ctx.beginPath();
+        ctx.arc(s.sx, s.sy, s.hw, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(14, 20, 23, 0.85)';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        ctx.fillStyle = focused.color;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.8;
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = multiInk;
+        ctx.fillText(s.label, s.sx, s.sy + .5);
+      }
+    }
+    ctx.restore();
+  }
+
+  // Draw hub ×N multiplier pills (Option C) when enabled
+  if (v.hubHits.length) {
+    ctx.save();
+    ctx.font = '800 9.5px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const h of v.hubHits) {
+      if (!h.onFocused) {
+        if (h.filtered) {
+          ctx.beginPath();
+          ctx.arc(h.sx, h.sy, 9.5, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(129, 217, 184, 0.25)';
+          ctx.strokeStyle = '#81d9b8';
+          ctx.lineWidth = 1.8;
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(h.sx, h.sy, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#e6eee9';
+        ctx.strokeStyle = '#182022';
+        ctx.lineWidth = 1.6;
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.roundRect(h.bx, h.by, h.bw, h.bh, h.bh / 2);
+      ctx.fillStyle = 'rgba(14, 20, 24, 0.94)';
+      ctx.strokeStyle = h.filtered ? '#81d9b8' : h.onFocused ? '#f5c96a' : '#a4b6af';
+      ctx.lineWidth = 1.25;
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = h.filtered ? '#81d9b8' : h.onFocused ? '#f5c96a' : '#d8e3de';
+      ctx.fillText(`×${h.lines.length}`, h.bx + h.bw / 2, h.by + h.bh / 2 + .5);
+    }
+    ctx.restore();
   }
   ctx.restore();
 }

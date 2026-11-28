@@ -1,5 +1,5 @@
 // Dedicated local-save worker. One parse per worker.
-import { parseSave, RawSizeError, SaveError, type PagedParseOptions } from './parse.ts';
+import { collectSave, computeCollectedRoutes, RawSizeError, SaveError, type PagedParseOptions } from './parse.ts';
 import { pagedFileStore, StoreError, type RawStore } from './raw-store.ts';
 import { canCreateTemp, createTempSaveFile, sweepTempFiles, type TempSaveFile } from './opfs-temp.ts';
 import { snapshotMap } from '../shared/local-preview.ts';
@@ -39,7 +39,10 @@ async function open(request: Extract<MainToWorkerMessage, { type: 'parse' }>) {
   let file = request.file;
   let diagnostics: ReturnType<typeof import('./worker-benchmark.ts').benchmark> | undefined;
   const backing: { temp?: TempSaveFile; store?: RawStore } = {};
-  const report = (progress: string, fraction?: number | null) => scope.postMessage({ type: 'progress', progress, fraction });
+  const report = (progress: string, fraction?: number | null) => {
+    if (diagnostics && fraction != null && fraction >= .5) diagnostics.stage(progress, backing.store);
+    scope.postMessage({type: 'progress', progress, fraction});
+  };
   let needsSweep = false;
   const dispose = async () => {
     if (!backing.temp) return;
@@ -78,19 +81,25 @@ async function open(request: Extract<MainToWorkerMessage, { type: 'parse' }>) {
       options.spill = { threshold: 256 * 2 ** 20, open: openDisk, discard: dispose, maxRawBytes: DISK_LIMIT };
     }
     diagnostics?.start();
-    const map = await parseSave({
+    const map = await collectSave({
       size: file.size,
       read: async (offset, length) => new Uint8Array(await file.slice(offset, offset + length).arrayBuffer()),
     }, report, options);
-    const finished = diagnostics ? performance.now() : 0;
-    const store = backing.store;
-    const estimate = diagnostics && store && await navigator.storage.estimate?.().then(e => e.usage).catch(() => undefined);
+
+    const stats = diagnostics && backing.store?.stats();
+    const estimate = diagnostics && stats && await navigator.storage.estimate?.().then(e => e.usage).catch(() => undefined);
     const tempBytes = diagnostics && backing.temp?.handle.getSize();
+    diagnostics?.stage('开始释放原始存储',backing.store);
+    delete options.store;
     await dispose();
-    await diagnostics?.complete(map, finished, store, tempBytes, estimate);
+    diagnostics?.stage('原始存储已释放');
+    await computeCollectedRoutes(map, report);
+    const calculated = performance.now();
     let snapshot: MapSnapshot | undefined;
     report('正在保存本地预览', .99);
     try { snapshot = snapshotMap(map); } catch { /* A snapshot is optional once extraction has succeeded. */ }
+    diagnostics?.stage('本地预览快照完成');
+    await diagnostics?.complete(map, calculated, stats, tempBytes, estimate);
     const buffers: ArrayBuffer[] = [map.terrain.pixels.buffer as ArrayBuffer];
     if (map.terrain.depthDm) buffers.push(map.terrain.depthDm.buffer as ArrayBuffer);
     if (map.terrain.shore4) buffers.push(map.terrain.shore4.buffer as ArrayBuffer);

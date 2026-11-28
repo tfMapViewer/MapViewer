@@ -11,7 +11,9 @@ FROM node:22-alpine
 WORKDIR /app
 ENV NODE_ENV=production PORT=8080 DATA_DIR=/data NODE_NO_WARNINGS=1
 COPY package.json ./
-COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/dist/client ./dist/client
+COPY --from=builder /app/dist/node/shared ./dist/node/shared
+COPY --from=builder /app/dist/node/i18n ./dist/node/i18n
 COPY public ./public
 COPY server ./server
 RUN mkdir -p /data && chown node:node /data

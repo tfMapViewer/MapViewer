@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { parseSync } from 'vite';
@@ -166,17 +167,23 @@ test('module import graph enforces parser / shared contract / viewer / client ad
   }
 
   // 2. src/parser: save extraction engine depends only on src/parser, src/shared, and src/vendor
-  for (const file of listFiles(join(ROOT, 'src/parser'))) {
+  for (const file of listFiles(join(ROOT, 'src/parser'), /\.(ts|mts|js|mjs)$/)) {
     const rel = relative(ROOT, file);
     const { deps } = collectDependencies(file);
     for (const dep of deps) {
       assert.ok(
-        dep.target?.startsWith('src/parser/') || dep.target?.startsWith('src/shared/') || dep.target?.startsWith('src/vendor/'),
+        dep.target?.startsWith('src/parser/') || dep.target?.startsWith('src/routing/') || dep.target?.startsWith('src/shared/') || dep.target?.startsWith('src/vendor/'),
         `${rel} must not depend on frontend or server, found ${dep.spec} (${dep.kind})`,
       );
     }
   }
 
+  for (const file of listFiles(join(ROOT, 'src/routing'), /\.(ts|mts|js|mjs)$/)) {
+    for (const dep of collectDependencies(file).deps) {
+      if (dep.target) assert.ok(dep.target.startsWith('src/routing/') || dep.target.startsWith('src/shared/'),
+        `Replay must run without the raw save reader: ${relative(ROOT,file)} imports ${dep.target}`);
+    }
+  }
   // 3. src/viewer: map display & i18n must never import src/parser or src/vendor or spawn Workers
   for (const file of listFiles(join(ROOT, 'src/viewer'))) {
     const rel = relative(ROOT, file);
@@ -284,6 +291,7 @@ test('CLI parse-save runs standalone without viewer, client, or server files', a
     await writeFile(join(scratch, 'package.json'), JSON.stringify({ type: 'module' }));
     await mkdir(join(scratch, 'dist/node'), { recursive: true });
     await mkdir(join(scratch, 'tools'), { recursive: true });
+    await cp(join(ROOT, 'dist/node/routing'), join(scratch, 'dist/node/routing'), { recursive:true });
     await cp(join(ROOT, 'dist/node/parser'), join(scratch, 'dist/node/parser'), { recursive: true });
     await cp(join(ROOT, 'dist/node/shared'), join(scratch, 'dist/node/shared'), { recursive: true });
     await cp(join(ROOT, 'dist/node/vendor'), join(scratch, 'dist/node/vendor'), { recursive: true });
@@ -300,6 +308,104 @@ test('CLI parse-save runs standalone without viewer, client, or server files', a
     assert.match(stdout, /payload bytes \d+/);
     assert.ok(existsSync(outPath));
   } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test('Docker runtime stage COPY layout boots and serves healthz and bilingual shells', async () => {
+  const dockerfile = readFileSync(join(ROOT, 'Dockerfile'), 'utf8');
+  const runtimeStage = dockerfile.split(/^FROM\s+/m).at(-1) ?? '';
+  const copyLines = runtimeStage
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => /^COPY\s+/.test(line));
+  assert.ok(copyLines.length > 0, 'Dockerfile runtime stage must contain COPY directives');
+
+  const scratch = await mkdtemp(join(tmpdir(), 'tf3-docker-runtime-'));
+  let child;
+  try {
+    for (const line of copyLines) {
+      const tokens = line.replace(/^COPY\s+/, '').split(/\s+/).filter(t => !t.startsWith('--'));
+      const destRaw = tokens.pop();
+      assert.ok(destRaw && tokens.length > 0, `unexpected COPY syntax: ${line}`);
+      for (const srcRaw of tokens) {
+        const relSrc = srcRaw.replace(/^\/app\//, '').replace(/^\.\//, '');
+        const absSrc = join(ROOT, relSrc);
+        const destBase = destRaw.replace(/^\.\//, '');
+        const absDest = destRaw.endsWith('/') || destRaw === '.'
+          ? join(scratch, destBase, basename(relSrc))
+          : join(scratch, destBase);
+        await mkdir(dirname(absDest), { recursive: true });
+        await cp(absSrc, absDest, { recursive: statSync(absSrc).isDirectory() });
+      }
+    }
+
+    const dataDir = join(scratch, 'data');
+    await mkdir(dataDir, { recursive: true });
+    const port = await new Promise((resolvePort, rejectPort) => {
+      const probe = createNetServer();
+      probe.once('error', rejectPort);
+      probe.listen(0, '127.0.0.1', () => {
+        const addr = probe.address();
+        probe.close(err => (err ? rejectPort(err) : resolvePort(addr.port)));
+      });
+    });
+
+    child = spawn(process.execPath, [join(scratch, 'server/server.js')], {
+      cwd: scratch,
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        DATA_DIR: dataDir,
+        ENGLISH_HOSTS: 'localhost',
+        NODE_NO_WARNINGS: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => { stderr += chunk; });
+
+    await new Promise((ready, fail) => {
+      let stdout = '';
+      const timer = setTimeout(() => fail(new Error(`server startup timeout\n${stdout}\n${stderr}`)), 10000);
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        stdout += chunk;
+        if (stdout.includes('listening on')) {
+          clearTimeout(timer);
+          ready();
+        }
+      });
+      child.once('exit', code => {
+        clearTimeout(timer);
+        fail(new Error(`server exited early with code ${code}\n${stderr}`));
+      });
+    });
+
+    const health = await fetch(`http://127.0.0.1:${port}/healthz`);
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { ok: true });
+
+    const zhRes = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(zhRes.status, 200);
+    assert.match(await zhRes.text(), /<html[^>]+lang="zh-CN"/);
+
+    const enRes = await fetch(`http://localhost:${port}/`);
+    assert.equal(enRes.status, 200);
+    assert.match(await enRes.text(), /<html[^>]+lang="en"/);
+
+    const enMissing = await fetch(`http://localhost:${port}/api/maps/0000000000`);
+    assert.equal(enMissing.status, 404);
+    assert.equal((await enMissing.json()).error, 'Map not found. The author may have deleted it.');
+  } finally {
+    if (child && child.exitCode === null) {
+      child.kill('SIGTERM');
+      await new Promise(ok => child.once('exit', ok));
+    }
     await rm(scratch, { recursive: true, force: true });
   }
 });

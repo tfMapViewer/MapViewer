@@ -1,3 +1,4 @@
+import { prepareTransportSeams } from './transport-seam.ts';
 import { englishReaderMessage } from '../i18n/reader.ts';
 import { payloadErrorText } from '../i18n/payload.ts';
 import { englishSite, ui } from './site-language.ts';
@@ -26,6 +27,8 @@ import { loadCatalog } from './assets.ts';
 import { menuAssets, infrastructureLabel } from './infrastructure.ts';
 import { climates } from './climates.ts';
 import { loadResourceLanguage } from './resource-names.ts';
+import { createLinePanel } from './line-panel.ts';
+import type { LinePanelController } from './line-panel.ts';
 import { MapView, facilityKind, normalizeAngle, wholeMapSize } from './map-view.ts';
 import type { MapFraming, MapPoint, MarkerDisplayMode } from './map-view.ts';
 import { decodeMap, encodeMap, summarize, PAYLOAD_FORMAT } from '../shared/mapdata.ts';
@@ -34,6 +37,7 @@ import type {
   MapSnapshot,
   PublicMapRecord,
   PublishedMapRecord,
+  RouteDocument,
 } from '../shared/types.ts';
 import type { ResourceDictionary } from './types.ts';
 
@@ -44,6 +48,7 @@ declare global {
       view: MapView;
       MapView: typeof MapView;
       decodeMap: typeof decodeMap;
+      setRoutes?: (doc: RouteDocument | undefined) => void;
     };
   }
 }
@@ -153,12 +158,16 @@ export function createViewerController(host: ViewerHost): ViewerController {
     return null;
   });
 
+  let linePanel: LinePanelController | null = null;
   const view = new MapView($<HTMLCanvasElement>('#map'), {
     isEnabled: k => layerBox(k).checked,
     markerModes,
     industryFilter: () => $<HTMLSelectElement>('#industryKind').value,
     onInfo: p => showInfo(p),
+    onLinePick: hit => linePanel?.handlePick(hit),
+    onLineHover: hover => linePanel?.handleHover(hover),
     onCameraChange: reason => {
+      linePanel?.repositionCard();
       if (reason === 'animation') {
         $('#north-arrow').style.transform = `rotate(${view.angle}deg)`;
         return;
@@ -185,6 +194,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       const line = h('span', { 'aria-hidden': 'true' });
       line.style.width = metres * zoom + 'px';
       $('#map-scale').replaceChildren(metres >= 1000 ? `${metres / 1000} km` : `${metres} m`, line);
+      linePanel?.repositionCard();
     },
   });
 
@@ -193,7 +203,18 @@ export function createViewerController(host: ViewerHost): ViewerController {
   });
 
   if (window.__tf3EnableBench === true) {
-    window.__tf3Viewer = { view, MapView, decodeMap };
+    window.__tf3Viewer = {
+      view,
+      MapView,
+      decodeMap,
+      setRoutes: doc => {
+        if (view.map) {
+          prepareTransportSeams(doc, view.map.terrain);
+          view.map.routes = doc;
+        }
+        linePanel?.setRoutes(doc);
+      },
+    };
   }
 
   function showInfo(p: MapPoint | null): void {
@@ -208,7 +229,26 @@ export function createViewerController(host: ViewerHost): ViewerController {
     const kind = p.city
       ? ui('城市', 'City') + (p.buildings ? ui(` · ${p.buildings} 栋建筑`, ` · ${p.buildings} ${p.buildings === 1 ? 'building' : 'buildings'}`) : '')
       : facilityKind(p);
-    info.textContent = [...new Set([p.name, p.missionName, p.typeName, kind, coordinates].filter(Boolean))].join(' · ');
+    const summary = [...new Set([p.name, p.missionName, p.typeName, kind, coordinates].filter(Boolean))].join(' · ');
+    const lookupKey = !p.city ? (p.entityId ?? p.name) : undefined;
+    const pos: [number, number] = [p.x, p.y];
+    const matchingLines = lookupKey ? (linePanel?.linesForStation(lookupKey, p.name, pos) ?? []) : [];
+    if (matchingLines.length) {
+      info.replaceChildren(
+        summary,
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn info-line-btn',
+            onclick: () => { linePanel?.openForStation(lookupKey!, p.name, pos); },
+          },
+          ui(`途经线路（${matchingLines.length}）`, `Lines (${matchingLines.length})`),
+        ),
+      );
+      return;
+    }
+    info.textContent = summary;
   }
 
   const climateSelect = $<HTMLSelectElement>('#climate');
@@ -274,9 +314,18 @@ export function createViewerController(host: ViewerHost): ViewerController {
   $('#fill').onclick = () => view.fit('cover', true);
   $('#fit').onclick = () => view.fit('contain', true);
   const zoomTools = $('.zoom-tools');
-  new ResizeObserver(() => {
-    $('#viewer-controls').style.setProperty('--zoom-tools-width', zoomTools.offsetWidth + 'px');
-  }).observe(zoomTools);
+  const vtitle = $('.vtitle');
+  const dockEl = $('.dock');
+  const scaleEl = $('#map-scale');
+  const controlsEl = $('#viewer-controls');
+  const syncControlMetrics = (): void => {
+    controlsEl.style.setProperty('--zoom-tools-width', zoomTools.offsetWidth + 'px');
+    controlsEl.style.setProperty('--vtitle-bottom', (vtitle.offsetTop + vtitle.offsetHeight + 10) + 'px');
+    controlsEl.style.setProperty('--dock-width', dockEl.offsetWidth + 'px');
+    controlsEl.style.setProperty('--scale-width', scaleEl.offsetWidth + 'px');
+  };
+  const controlResizeObserver = new ResizeObserver(syncControlMetrics);
+  for (const target of [zoomTools, vtitle, dockEl, scaleEl]) controlResizeObserver.observe(target);
   $('#plus').onclick = () => view.zoomByButton(1.6);
   $('#minus').onclick = () => view.zoomByButton(1 / 1.6);
   $$<HTMLInputElement>('[data-layer]').forEach(a => { a.onchange = () => view.draw(); });
@@ -330,14 +379,20 @@ export function createViewerController(host: ViewerHost): ViewerController {
   function closePopovers(): void {
     for (const panel of popovers) panel.open = false;
   }
+  linePanel = createLinePanel(view, { closePopovers });
   document.addEventListener('pointerdown', e => {
     if (!(e.target as Element | null)?.closest('.map-popover, #site-language')) closePopovers();
   });
-  $('#viewer').addEventListener('keydown', e => {
-    if (e.key !== 'Escape') return;
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || $('#viewer').hidden) return;
+    if (document.querySelector('dialog[open]')) return;
     const panel = popovers.find(p => p.open);
-    closePopovers();
-    panel?.querySelector('summary')?.focus();
+    if (panel) {
+      closePopovers();
+      panel.querySelector('summary')?.focus();
+      return;
+    }
+    linePanel?.handleEscape();
   });
 
   const infraMenu = $<HTMLDetailsElement>('#infra-menu');
@@ -368,6 +423,8 @@ export function createViewerController(host: ViewerHost): ViewerController {
 
   function showMap(map: MapData): void {
     view.setMap(map);
+    linePanel?.setRoutes(map.routes);
+    syncControlMetrics();
     updateOrientation(true);
     updateTerrainKeys();
     layerBox('houses').disabled = !map.townBlocks?.length;
@@ -1109,6 +1166,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
         activeLoad.cancel(); activeLoad = null; local = null;
       }
       closePopovers();
+      linePanel?.clearTransient();
     },
     prepareLanguageChange(selected: string): LanguageChangeDecision {
       if (pendingPublications > 0) {

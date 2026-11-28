@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseSave, SaveError } from '../dist/node/parser/parse.js';
+import { memoryStore, StoreError } from '../dist/node/parser/raw-store.js';
 import { summarize } from '../dist/node/shared/mapdata.js';
 
 const NEW = process.env.TF3_SAMPLE_NEW;
@@ -199,6 +200,21 @@ for (const [slug, count, missing] of [
 }
 
 const testTrack = new URL('../data/promo-saves/na265553.sav', import.meta.url);
+test('a read failure during route extraction rejects the whole save', { skip: !existsSync(testTrack) && 'sample missing' }, async () => {
+  const store = memoryStore();
+  const page = store.page.bind(store);
+  const failure = new StoreError('read');
+  let readingRoutes = false;
+  store.page = index => {
+    if (readingRoutes) throw failure;
+    return page(index);
+  };
+  const source = bytesSource(await readFile(testTrack));
+  await assert.rejects(parseSave(source, progress => {
+    if (progress === '正在采集站台、线路和车辆记录') readingRoutes = true;
+  }, {store}), error => error === failure);
+});
+
 test('test track has five named facilities and no town entities', { skip: !existsSync(testTrack) && 'sample missing' }, async () => {
   const map = await parseFile(testTrack);
   assert.deepEqual(map.cities, []);

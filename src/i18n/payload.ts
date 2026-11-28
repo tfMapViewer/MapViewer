@@ -13,7 +13,10 @@ const messages: Record<string, string> = {
   "地图道口数据损坏": "Level crossing data is corrupt.",
   "地图资源包信息损坏": "Map resource package data is corrupt.",
   "地图设施标识损坏": "Facility identifiers are corrupt.",
-  "地图地块数据损坏": "Map plot data is corrupt."
+  "地图地块数据损坏": "Map plot data is corrupt.",
+  "线路缓存版本无效": "Invalid route cache version.",
+  "地图线路数据损坏": "Route line data is corrupt.",
+  "地图路网数据损坏": "Routing network data is corrupt."
 };
 
 export function payloadErrorText(message: string, english: boolean): string {

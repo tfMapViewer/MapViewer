@@ -1,6 +1,9 @@
+import {checkNetworkFacts} from './network-facts.ts';
 import { isPlotSurfaceId } from './plot-surfaces.ts';
 import { indexShoreTiles } from './shore4.ts';
 import { PAYLOAD_FORMAT, PayloadError, packMapBytes, unpackMapBytes } from './map-compression.ts';
+import { packRouteDocument, unpackRouteDocument } from './route-data.ts';
+import type { PackedRouteDocument } from './route-data.ts';
 import { SUPPORTED_VERSIONS } from './formats.ts';
 import { localResourcePath } from './resource-id.ts';
 import { industryType } from './industry.ts';
@@ -62,6 +65,9 @@ interface SerializedMeta {
   structures?: [number, ...unknown[]][];
   edgeTemplateIndex?: number[];
   edgeTemplates?: string[];
+  routeDoc?: PackedRouteDocument;
+  routingFacts?: MapData['routingFacts'];
+  routeCacheVersion?: number;
   [key: string]: unknown;
 }
 
@@ -70,6 +76,7 @@ export function summarize(map: MapData): MapSummary {
   for (const e of map.edges) if (e[0]) rail++; else road++;
   const count = (re: RegExp) => map.fac.filter(f => re.test(localResourcePath(f.path))).length;
   const t = map.terrain;
+  const lineCount = map.routes?.lines.length;
   return {
     game: map.version,
     date: map.date || null,
@@ -83,6 +90,7 @@ export function summarize(map: MapData): MapSummary {
     airports: count(/^stations\/air\//),
     rail,
     road,
+    ...(lineCount ? { lines: lineCount } : {}),
   };
 }
 
@@ -160,6 +168,9 @@ export async function encodeMap(map: MapData, extra: EncodeMapExtra = {}): Promi
     return idx;
   });
   meta.edgeTemplates = [...templates.keys()];
+  if (map.routingFacts) meta.routingFacts = map.routingFacts;
+  if (map.routeCacheVersion !== undefined) meta.routeCacheVersion = map.routeCacheVersion;
+  if (map.routes !== undefined) meta.routeDoc = packRouteDocument(map.routes);
   const json = new TextEncoder().encode(JSON.stringify(meta));
   const jsonPad = (json.length + 3) & ~3, kindBytes = (n + 3) & ~3;
   const buf = new Uint8Array(12 + jsonPad + kindBytes + n * 32 + pixels.length + depthBytes + (coast?.length || 0)), dv = new DataView(buf.buffer);
@@ -185,7 +196,7 @@ export async function encodeMap(map: MapData, extra: EncodeMapExtra = {}): Promi
 const round = (v: number): number => Math.round(v * 10) / 10;
 
 // Accept both legacy layouts and the v4 envelope, with or without outer gzip.
-export async function decodeMap(bytes: Uint8Array): Promise<DecodedMap> {
+export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCachedRoutes=true} = {}): Promise<DecodedMap> {
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
     try { bytes = await pipe(bytes, new DecompressionStream('gzip')); } catch { throw new PayloadError('地图数据损坏'); }
   }
@@ -197,6 +208,8 @@ export async function decodeMap(bytes: Uint8Array): Promise<DecodedMap> {
   if (12 + jl > bytes.length) throw new PayloadError('地图数据损坏');
   let meta: SerializedMeta;
   try { meta = JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + jl))) as SerializedMeta; } catch { throw new PayloadError('地图数据损坏'); }
+  if (meta.routingFacts !== undefined) checkNetworkFacts(meta.routingFacts, verifyNetwork);
+  if (meta.routeCacheVersion !== undefined && (!Number.isSafeInteger(meta.routeCacheVersion) || meta.routeCacheVersion < 1)) throw new PayloadError('线路缓存版本无效');
   if (meta.sourceSha256 !== undefined && (typeof meta.sourceSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.sourceSha256))) {
     throw new PayloadError('存档校验信息无效，请重新选择原始存档。');
   }
@@ -267,6 +280,7 @@ export async function decodeMap(bytes: Uint8Array): Promise<DecodedMap> {
         (baseResource !== undefined && baseResource !== true)) throw new PayloadError('地图设施标识损坏');
     refs.set(i, { ...(entityId != null && { entityId }), ...(baseResource && { baseResource }) });
   }
+  const routes = loadCachedRoutes && meta.routeDoc !== undefined ? unpackRouteDocument(meta.routeDoc) : undefined;
   return {
     ...(meta.packages && { packages: meta.packages }),
     version: meta.game,
@@ -279,6 +293,9 @@ export async function decodeMap(bytes: Uint8Array): Promise<DecodedMap> {
     townBlocks,
     crossings,
     ...(roadNodes && { roadNodes }),
+    ...(routes && { routes }),
+    ...(meta.routingFacts && {routingFacts:meta.routingFacts}),
+    ...(meta.routeCacheVersion !== undefined && {routeCacheVersion:meta.routeCacheVersion}),
     cities: meta.cities.map(([name, x, y, buildings, population]) => {
       const city: CityRecord = { name, x, y, buildings };
       if (Number.isSafeInteger(population) && population >= 0) city.population = population;

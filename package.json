@@ -11,7 +11,7 @@
     "dev:server": "npm run build:node && node --watch server/server.js",
     "dev:client": "vite",
     "typecheck": "tsc --noEmit",
-    "build:node": "tsc -p tsconfig.node.json",
+    "build:node": "tsc -p tsconfig.node.json && node -e \"require('node:fs').copyFileSync('src/routing/tf3_routing.wasm','dist/node/routing/tf3_routing.wasm')\"",
     "build:client": "vite build",
     "build:cloudflare": "node deploy/cloudflare/package.js",
     "build": "npm run build:node && npm run build:client",

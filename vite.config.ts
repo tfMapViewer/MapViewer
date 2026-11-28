@@ -58,8 +58,12 @@ export default defineConfig({
   },
   worker: {
     format: 'es',
+    rollupOptions: { output: { entryFileNames: 'bundle/save-parser-worker-[hash].js' } },
   },
   build: {
+    rollupOptions: {
+      input: {index:'index.html', 'routing-replay-worker':'src/routing/replay-worker.ts'},
+    },
     outDir: 'dist/client',
     assetsDir: 'bundle',
     emptyOutDir: true,

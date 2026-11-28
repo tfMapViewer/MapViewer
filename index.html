@@ -136,11 +136,132 @@
         </div>
       </div>
 
+      <aside id="line-drawer" class="glass line-drawer" aria-label="运营线路面板" hidden>
+        <div class="drawer-header">
+          <div class="drawer-title">
+            <h2>运营线路</h2>
+            <span class="count-badge" id="line-count">0</span>
+          </div>
+          <div class="drawer-header-actions">
+            <select id="line-sort-select" class="drawer-select drawer-sort" aria-label="线路排序方式">
+              <option value="default">排序 · 默认</option>
+              <option value="name">排序 · 按名称</option>
+              <option value="length-desc">排序 · 长度(长→短)</option>
+              <option value="length-asc">排序 · 长度(短→长)</option>
+              <option value="stops-desc">排序 · 站数(多→少)</option>
+              <option value="mode">排序 · 按交通方式</option>
+            </select>
+            <button class="btn icon-only" id="line-drawer-close" type="button" aria-label="收起线路面板">✕</button>
+          </div>
+        </div>
+        <div class="drawer-controls">
+          <div class="search-wrap">
+            <svg class="search-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+            </svg>
+            <input id="line-search" class="search-input" type="search" placeholder="搜索线路名或经停站点…" aria-label="搜索线路名或经停站点">
+            <button id="line-search-clear" class="search-clear" type="button" hidden aria-label="清空搜索">✕</button>
+          </div>
+          <div id="line-station-filter" class="station-filter-bar" hidden>
+            <span id="line-station-filter-text"></span>
+            <button id="line-station-filter-clear" type="button">清除</button>
+          </div>
+          <div id="line-mode-bar" class="mode-icon-bar" role="toolbar" aria-label="交通方式筛选与地图显示">
+            <button type="button" class="mode-icon-btn" data-mode-group="road" aria-pressed="false" aria-label="道路（公交/货车）" title="道路（公交/货车）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h9.6c1.1 0 2.1.7 2.4 1.8l1 3.4V15.5A1.5 1.5 0 0 1 18 17h-.8M13.6 17H9.6M6 17H5.5A1.5 1.5 0 0 1 4 15.5z"/>
+                <path d="M4 11.5h15.3M10 6v5.5"/>
+                <circle cx="7.8" cy="17" r="1.8"/>
+                <circle cx="15.4" cy="17" r="1.8"/>
+              </svg>
+            </button>
+            <button type="button" class="mode-icon-btn" data-mode-group="tram" aria-pressed="false" aria-label="有轨电车" title="有轨电车">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8.5 3.5h7M12 3.5 14.5 5.6 12 7.8 9.5 5.6Z"/>
+                <rect x="6" y="7.8" width="12" height="10.2" rx="2.4"/>
+                <path d="M6 13.2h12M12 7.8v5.4M8.2 18 6.8 20.8M15.8 18l1.4 2.8"/>
+                <circle cx="9.2" cy="15.6" r="0.9" fill="currentColor" stroke="none"/>
+                <circle cx="14.8" cy="15.6" r="0.9" fill="currentColor" stroke="none"/>
+              </svg>
+            </button>
+            <button type="button" class="mode-icon-btn" data-mode-group="rail" aria-pressed="false" aria-label="铁路" title="铁路">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3.5 7.5h7.8c2.2 0 4.3 1 5.8 2.6l2.4 2.6c.6.7.2 1.8-.8 1.8H3.5"/>
+                <path d="M3.5 11.2h11.3M8 7.5v3.7M3.5 20h17"/>
+                <circle cx="6.8" cy="17.2" r="1.3" fill="currentColor" stroke="none"/>
+                <circle cx="11.5" cy="17.2" r="1.3" fill="currentColor" stroke="none"/>
+              </svg>
+            </button>
+            <button type="button" class="mode-icon-btn" data-mode-group="water" aria-pressed="false" aria-label="水运" title="水运">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8.5 4.8h3v3.4h-3zM6 8.2h8.2l1.8 3H6z"/>
+                <path d="M3.5 11.2h17l-2.1 5a2 2 0 0 1-1.8 1.2H7.4a2 2 0 0 1-1.8-1.2z"/>
+                <path d="M3.5 20.2c1.4-.9 2.8-.9 4.2 0s2.8.9 4.3 0 2.8-.9 4.3 0 2.8.9 4.2 0"/>
+              </svg>
+            </button>
+            <button type="button" class="mode-icon-btn" data-mode-group="air" aria-pressed="false" aria-label="航空（飞机/直升机）" title="航空（飞机/直升机）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3.3c.8 0 1.4.7 1.4 1.6v4.3l6.1 3.7v1.8l-6.1-1.8v4l2.2 1.5v1.4L12 18.8l-3.6 1v-1.4l2.2-1.5v-4l-6.1 1.8v-1.8l6.1-3.7V4.9c0-.9.6-1.6 1.4-1.6z"/>
+              </svg>
+            </button>
+            <span class="mode-icon-sep" aria-hidden="true"></span>
+            <button type="button" class="mode-icon-btn" id="line-show-all-btn" aria-pressed="false" aria-label="在地图上显示全部已筛选线路" title="在地图上显示全部已筛选线路">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 12s3.5-5.8 9.5-5.8 9.5 5.8 9.5 5.8-3.5 5.8-9.5 5.8S2.5 12 2.5 12z"/>
+                <circle cx="12" cy="12" r="2.8" fill="currentColor" stroke="none"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="line-pinned-bar" class="pinned-bar" hidden>
+          <div class="pinned-bar-head">
+            <span id="line-pinned-label"></span>
+            <button id="line-clear-pins" type="button">清空钉选</button>
+          </div>
+          <div id="line-pinned-pills" class="pinned-pills"></div>
+        </div>
+        <div id="line-list" class="line-list" role="listbox" aria-label="线路列表"></div>
+        <div class="drawer-footer">
+          <label class="opt-check"><input type="checkbox" id="line-opt-dim" checked>弱化底图</label>
+          <label class="opt-check"><input type="checkbox" id="line-opt-fold-bus" checked>远景折叠公交/航线</label>
+          <label class="opt-check"><input type="checkbox" id="line-opt-hubs">枢纽计数</label>
+        </div>
+      </aside>
+
+      <div id="route-strip" class="glass route-strip" aria-label="当前选中线路站序" hidden>
+        <div class="strip-top">
+          <div class="strip-identity">
+            <span class="line-dot" id="strip-dot" aria-hidden="true"></span>
+            <span class="strip-title" id="strip-title"></span>
+            <span class="mode-tag" id="strip-mode"></span>
+            <span class="strip-meta" id="strip-meta"></span>
+          </div>
+          <div class="strip-actions">
+            <button class="btn sm" id="strip-fit" type="button">定位全线</button>
+            <button class="btn icon-only" id="strip-close" type="button" aria-label="取消选中线路">✕</button>
+          </div>
+        </div>
+        <div id="strip-stops" class="stop-rail" aria-label="经停站点"></div>
+      </div>
+
+      <div id="line-map-card" class="glass map-card" hidden>
+        <div class="map-card-head">
+          <strong id="line-card-title"></strong>
+          <button class="btn icon-only" id="line-card-close" type="button" aria-label="关闭列表">✕</button>
+        </div>
+        <div class="map-card-sub" id="line-card-sub"></div>
+        <div class="map-card-list" id="line-card-list"></div>
+        <div class="map-card-foot" id="line-card-foot"></div>
+      </div>
+
+      <div id="line-hover-tip" class="hover-tip" hidden></div>
+
       <div class="float-bottom">
         <div class="map-tools">
           <div id="info" class="glass info" role="status"></div>
           <div class="glass dock">
             <select id="places" aria-label="定位城市或设施"></select>
+            <button id="line-toggle" class="btn" type="button" aria-expanded="false" aria-controls="line-drawer" hidden>线路</button>
             <details id="layer-menu" class="map-popover" name="viewer-panel">
               <summary class="btn">图层与配色</summary>
               <div class="glass panel layer-panel">

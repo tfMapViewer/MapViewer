@@ -14,6 +14,7 @@ import { normalizeSort, SQL } from './sql.js';
 import { trafficCounter } from './traffic.js';
 
 const STATIC_TYPES = Object.freeze({
+  '.wasm': 'application/wasm',
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -311,6 +312,12 @@ export function createNodeAssets({ rootDir, clientDir, publicDir, nodeEnv }) {
             : 'no-cache';
         const etag = 'W/"' + info.size.toString(36) + '-' + info.mtimeMs.toString(36) + '"';
         const headers = new Headers(SECURITY_HEADERS);
+        if (isBuilt && /^bundle\/(?:save-parser|routing-replay)-worker-[\w-]+\.js$/.test(rel)) {
+          headers.set(
+            'Content-Security-Policy',
+            SECURITY_HEADERS['Content-Security-Policy'].replace("script-src 'self'", "script-src 'self' 'wasm-unsafe-eval'"),
+          );
+        }
         headers.set('Cache-Control', cache);
         headers.set('ETag', etag);
         if (etagMatches(request.headers.get('if-none-match'), etag)) {

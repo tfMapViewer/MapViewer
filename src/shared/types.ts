@@ -121,6 +121,79 @@ export type ModelInstance =
   | [modelIndex: number, x: number, y: number, a: number, b: number, c: number, d: number]
   | [modelIndex: number, x: number, y: number, a: number, b: number, c: number, d: number, z: number];
 
+export interface RouteWaypoint {
+  entity?: number;
+  edge?: number;
+  param?: number;
+  x?: number;
+  y?: number;
+}
+
+export interface RouteStop {
+  id: number;
+  name: string;
+  station?: number;
+  terminal?: number;
+  x?: number;
+  y?: number;
+  platform?: [number, number];
+  waypoints?: RouteWaypoint[];
+}
+
+export interface RouteObservedLeg {
+  extent: 'full' | 'partial';
+  xy: number[];
+  keys?: (number | null)[];
+  interpolatedBeforeEdge?: number[];
+}
+
+export interface RouteEstimateLeg {
+  profile?: 'rail' | 'road' | 'tram' | 'air' | 'helicopter' | 'water';
+  gates?: [number, number];
+  turnRadiusMeters?: number;
+  radiusSource?: 'other-leg' | 'default';
+  departureMeters?: number;
+  departureSource?: 'other-leg';
+  exactAnchors?: boolean;
+  method?: string;
+  xy: number[];
+  keys?: number[];
+  anchorGapMeters?: number[];
+}
+
+export interface RouteHistoryLeg {
+  method: string;
+  date: string;
+  sourceHash: string;
+  xy: number[];
+}
+
+export interface RouteLeg {
+  from: number;
+  to: number;
+  observed?: RouteObservedLeg;
+  estimate?: RouteEstimateLeg;
+  history?: RouteHistoryLeg;
+}
+
+export interface RouteLine {
+  id: number;
+  name: string;
+  color: string;
+  modes: number;
+  stops: RouteStop[];
+  legs: RouteLeg[];
+}
+
+export interface RouteDocument {
+  schemaVersion: 1;
+  hash?: string;
+  date?: string | null;
+  version?: number;
+  warnings?: string[];
+  lines: RouteLine[];
+}
+
 export interface MapData {
   packages?: string[];
   sourceSha256?: string;
@@ -136,6 +209,9 @@ export interface MapData {
   townBlocks?: TownBlock[];
   models?: string[];
   instances?: ModelInstance[];
+  routes?: RouteDocument;
+  routingFacts?: import('./network-facts.ts').NetworkFacts;
+  routeCacheVersion?: number;
   warnings?: string[];
 }
 
@@ -172,6 +248,7 @@ export interface MapSummary {
   airports: number;
   rail: number;
   road: number;
+  lines?: number;
   payloadRevision?: string | number;
 }
 

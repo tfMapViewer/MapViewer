@@ -1,3 +1,4 @@
+import { componentPositions } from './component-index.ts';
 import { packShoreTile } from '../shared/shore4.ts';
 import { SUPPORTED_VERSIONS } from '../shared/formats.ts';
 import { isLandmarkConstruction, isLandmarkModel, landmarkIdentity } from '../shared/landmarks.ts';
@@ -58,6 +59,7 @@ export interface PagedParseOptions extends ParseOptions {
 }
 
 interface ParsedEdgeRecord {
+  signals?: number[];
   end: number;
   values: NetworkEdge;
   nodes: [number, number];
@@ -198,7 +200,19 @@ async function decompressSave(
 }
 
 // source: { size, read(offset, length) -> Promise<Uint8Array> }
-export async function parseSave(
+export async function parseSave(source: SaveReader, progress: ParseProgressCallback = () => {},
+  options: PagedParseOptions = {}): Promise<ParsedMap> {
+  const map = await collectSave(source, progress, options);
+  await computeCollectedRoutes(map, progress);
+  return map;
+}
+export async function computeCollectedRoutes(map: ParsedMap, progress: ParseProgressCallback) {
+  if (!map.routingFacts) return;
+  progress('正在从简化地图计算线路', .98);
+  const {calculateSavedRoutes} = await import('../routing/network.mjs');
+  await calculateSavedRoutes(map, stage => progress(stage, .98));
+}
+export async function collectSave(
   source: SaveReader,
   progress: ParseProgressCallback = () => {},
   options: PagedParseOptions = {},
@@ -435,7 +449,11 @@ export async function parseSave(
     const kind = U(p + 56), index = U(p + 60);
     const structure = kind === 1 ? bridges.get(index) : kind === 2 ? tunnels.get(index) : null;
     if (structure) (values as unknown[]).push(structure, U(p), U(p + 4));
-    return { end: k + 4 + n, values, nodes: [U(p), U(p + 4)] };
+    let signals: number[] | undefined;
+    if (values[0]) for (let i = 0; i < U(p+64); i++) {
+      if (U(p+72+i*8) === 2) (signals ??= []).push(U(p+68+i*8));
+    }
+    return { end: k + 4 + n, signals, values, nodes: [U(p), U(p + 4)] };
   }
   let edgeRecords: ParsedEdgeRecord[] = [], skip = 0;
   for (const o of hits('.street')) {
@@ -566,11 +584,17 @@ export async function parseSave(
   progress('正在读取城市和名称', 0.72);
   const ents = entityTable();
   const crossings = readCrossings(ents);
+  const railSignals = new Set<number>(), streetPairs = new Set<string>();
   const roadNodes: number[] = [];
   const edges: NetworkEdge[] = [];
   for (const record of edgeRecords) {
     edges.push(record.values);
-    if (!record.values[0] && !record.values[9]) roadNodes.push(...record.nodes);
+    for (const id of record.signals || []) railSignals.add(id);
+    if (!record.values[0] && !record.values[9]) {
+      roadNodes.push(...record.nodes);
+      const [a,b] = record.nodes;
+      streetPairs.add(Math.min(a,b) + '/' + Math.max(a,b));
+    }
   }
   const constructions = ents ? constructionEntities(ents) : undefined;
   const linked = constructions?.placed;
@@ -584,6 +608,8 @@ export async function parseSave(
     }
   }
   const names = ents && (namesTable(ents) || namesFromFacilities(ents, linked));
+  let boxHeader: number | undefined;
+  const positions = ents && names ? componentPositions(store, typeCounts(ents), U, hits, version === 568 && constructions?.type === 38 ? 22 : 16) : undefined;
   progress('正在读取建筑', 0.77);
   const { buildings, models, instances, simplified } = readPlacedRecords(!!names);
   let located: CityRecord[] | null = null;
@@ -612,7 +638,21 @@ export async function parseSave(
   }
   if (simplified) warnings.push('建筑将以简化图形显示');
   const day = U(20), date = day > 2300000 && day < 2600000 ? julianDate(day) : null;
-  progress('正在准备地图预览', .98);
+  let routingFacts: ParsedMap['routingFacts'];
+  if (ents && names) {
+    progress('正在采集站台、线路和车辆记录', .96);
+    try {
+      const {collectLineFacts} = await import('./routing/lines.js');
+      const counts = typeCounts(ents);
+      routingFacts = collectLineFacts({version, streetPairs, counts, positions, railSignals, ents, names, size, hits, U, F, B,
+        centers: ids => townBoxes(ents, names, ids)}) ?? undefined;
+    } catch (err) {
+      if (err instanceof StoreError) throw err;
+      console.warn('读取线路失败', err);
+    }
+  }
+  if (!routingFacts) warnings.push('未能验证存档线路记录');
+  progress('简化地图采集完成', .97);
   return {
     ...(packages && { packages }),
     sourceSha256,
@@ -629,6 +669,7 @@ export async function parseSave(
     instances,
     warnings,
     rawSize: size,
+    ...(routingFacts && {routingFacts}),
   };
 
   // Crossing table: vec<node>, vec<connecting edge>, rcr index, flag, i64 time.
@@ -780,7 +821,7 @@ export async function parseSave(
     if (!owners.size) return;
     const live = typeCounts(ents).get(groundType);
     if (live === undefined) return;
-    for (const header of hits(groundType)) {
+    for (const header of positions ? positions(groundType, true) : hits(groundType)) {
       if (U(header) !== groundType) continue;
       const free = U(header + 12), count = live + free, at = header + 16 + 4 * free;
       if (at + 4 + 4 * count > size || U(at) !== count) continue;
@@ -890,9 +931,15 @@ export async function parseSave(
     const x0 = resolvedTerrain.left - 2000, x1 = resolvedTerrain.left + resolvedTerrain.w * 8 + 2000;
     const y1 = resolvedTerrain.top + 2000, y0 = resolvedTerrain.top - resolvedTerrain.h * 8 - 2000;
     const zero = (i: number) => (U(i) & 0x7fffffff) === 0;
+    const countOffset = version === 568 ? 16 : 17;
+    function collectBuilding(p:number, parcels:number) {
+      if (p < nextBuilding) return;
+      nextBuilding = p+21;
+      readBuilding(p,countOffset,parcels,buildings);
+    }
     for (let pi = 0; pi < pageCount && (index.size || readBuildings); pi++) {
       const pg = pageAt(pi)!, base = pi * PAGE, end = Math.min(PAGE, size - base);
-      if (readBuildings) nextBuilding = scanBuildingPage(pg, base, nextBuilding, buildings);
+      positions?.indexPage(pi, pg, collectBuilding, countOffset);
       if (!index.size) continue;
       for (let k = pg.indexOf(0x3f); k >= 0 && k < end; k = pg.indexOf(0x3f, k + 1)) {
         if (k >= 3 ? (pg[k - 1] !== 0x80 || pg[k - 2] || pg[k - 3]) : U(base + k - 3) !== 0x3f800000) continue;
@@ -1119,24 +1166,25 @@ export async function parseSave(
 
   // Component 0 is a packed array of world-space min/max XYZ boxes. Its first
   // row spans the terrain. Town boxes in the supported layouts span 180 m on each axis.
-  function townBoxes(ents: EntityTable, names: NamesLookup): Map<number, [number, number]> | null {
+  function townBoxes(ents: EntityTable, names: NamesLookup, selected?: Set<number>): Map<number, [number, number]> | null {
     const { left, top, w, h } = resolvedTerrain, bottom = top - 8 * h, right = left + 8 * w;
     tmp.setFloat32(0, left, true);
     const high = tmp.getUint8(3), live = typeCounts(ents).get(0);
     if (!live) return null;
-    for (const last of hits(high)) {
+    for (const last of boxHeader === undefined ? hits(high) : [boxHeader]) {
       const start = last - 3;
       if (start < 12 || F(start) !== left || F(start + 4) !== bottom || F(start + 12) !== right || F(start + 16) !== top) continue;
       const count = U(start - 4), free = count - live, head = start - 12 - 4 * free;
       if (free < 0 || head < 0 || start + 24 * count > size || U(head) !== 0 || U(head + 4) !== free) continue;
+      boxHeader = last;
       const centers = new Map<number, [number, number]>();
       for (let e = 0; e < ents.n; e++) {
-        if (!ents.live(e) || ents.get(e, names.type) === undefined || ents.get(e, 10) === undefined) continue;
+        if ((selected && !selected.has(e)) || !ents.live(e) || ents.get(e, names.type) === undefined || ents.get(e, 10) === undefined) continue;
         const slot = ents.get(e, 0);
         if (slot === undefined || (slot & SLOT) >= count) continue;
         const p = start + 24 * (slot & SLOT), x = F(p), y = F(p + 4), z = F(p + 8);
         const maxX = F(p + 12), maxY = F(p + 16), maxZ = F(p + 20);
-        if (![maxX - x, maxY - y, maxZ - z].every(span => Math.abs(span - 180) < .02)) continue;
+        if (![maxX - x, maxY - y, maxZ - z].every(span => selected ? Number.isFinite(span) && span >= 0 : Math.abs(span - 180) < .02)) continue;
         const cx = (x + maxX) / 2, cy = (y + maxY) / 2;
         if (cx >= left && cx <= right && cy >= bottom && cy <= top) centers.set(e, [cx, cy]);
       }
@@ -1146,34 +1194,15 @@ export async function parseSave(
   }
 
   // ---- towns: retain parcel-centre positions where available, or use the entity's own world bounds.
-  function scanBuildingPage(pg: Uint8Array, base: number, next: number, out: BuildingRecord[]): number {
-    const countOffset = version === 568 ? 16 : 17; // 568 has no byte flag before the parcel vector
-    const ok8 = (b: number) => b >= 1 && b <= 4;
-    function at(p: number): void {
+  function readBuilding(p:number, countOffset:number, n:number, out: BuildingRecord[]): void {
       const a = U(p), b = U(p + 4);
       if (a === 0 || (b !== a && b !== FREE)) return;
-      const n = B(p + countOffset), q = p + countOffset + 4 + 4 * n;
+      const q = p + countOffset + 4 + 4 * n;
       if (q + 20 > size) return;
       const parcels: number[] = [];
       for (let j = 0; j < n; j++) { const v = U(p + countOffset + 4 + 4 * j); if (!v) return; parcels.push(v); }
       const depth = U(q), height = F(q + 4), town = U(q + 8);
       if (depth >= 1 && depth <= 4 && height > 2 && height < 120 && town) out.push([town, parcels, a]);
-    }
-    const lim = Math.min(PAGE - 21, size - base - 21);
-    let i = Math.max(0, next - base);
-    for (; i <= lim; i++) {
-      const l = pg[i + 8];
-      if (l < 1 || l > 4 || pg[i + 9] || pg[i + 10] || pg[i + 11] || pg[i + countOffset + 1] || pg[i + countOffset + 2] || pg[i + countOffset + 3]) continue;
-      const f = pg[i + 16], c = pg[i + countOffset];
-      if ((countOffset === 17 && f > 1) || c < 1 || c > 4) continue;
-      at(base + i); i += 20;
-    }
-    for (; i < PAGE && base + i + 21 <= size; i++) {
-      const p = base + i;
-      if (B(p + 9) || B(p + 10) || B(p + 11) || B(p + countOffset + 1) || B(p + countOffset + 2) || B(p + countOffset + 3) || !ok8(B(p + 8)) || (countOffset === 17 && B(p + 16) > 1) || !ok8(B(p + countOffset))) continue;
-      at(p); i += 20;
-    }
-    return base + i;
   }
   function readParcels(): ParcelChain | null {
     for (const pos of hits(4)) {
@@ -1211,7 +1240,7 @@ export async function parseSave(
   function townPopulations(counts: Map<number, number>, buildings: BuildingRecord[]): Map<number, number> | null {
     const type = 48, rowSize = 120, live = counts.get(type);
     if (!live) return null;
-    for (const p of hits(type)) {
+    for (const p of positions ? positions(type) : hits(type)) {
       if (U(p) !== type) continue;
       const free = U(p + 4), n = live + free, header = p + 8 + 4 * free;
       const start = header + 8;
