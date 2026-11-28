@@ -228,15 +228,42 @@ test('module import graph enforces parser / shared contract / viewer / client ad
     );
   }
 
-  // 5. server: must never import parser, viewer, or vendor modules
+  // 5. server: must never import parser, viewer, or vendor modules; shared core must stay platform-agnostic
+  const sharedServerFiles = new Set(['server/app.js', 'server/sql.js', 'server/discovery.js', 'server/messages.js']);
+  const nodeOnlyBuiltins = new Set(['node:http', 'node:https', 'node:fs', 'node:fs/promises', 'node:path', 'node:sqlite', 'node:stream', 'node:stream/promises', 'node:url']);
   for (const file of listFiles(join(ROOT, 'server'))) {
-    const rel = relative(ROOT, file);
+    const rel = relative(ROOT, file).replaceAll('\\', '/');
     const { deps } = collectDependencies(file);
     for (const dep of deps) {
-      if (!dep.target) continue; // node:* built-ins
+      if (!dep.target) {
+        if (sharedServerFiles.has(rel)) {
+          assert.ok(!nodeOnlyBuiltins.has(dep.spec), `${rel} must stay Worker-compatible and not import ${dep.spec}`);
+        }
+        continue; // node:* built-ins
+      }
       assert.ok(
         dep.target.startsWith('server/') || dep.target.startsWith('dist/node/shared/') || ['dist/node/i18n/payload.js', 'dist/node/i18n/request-language.js'].includes(dep.target),
         `${rel} must only import server modules, shared data modules or the payload error dictionary, found ${dep.spec} (${dep.kind})`,
+      );
+      if (sharedServerFiles.has(rel)) {
+        assert.ok(dep.target !== 'server/node-adapter.js' && dep.target !== 'server/server.js',
+          `${rel} must not depend on Node adapter ${dep.target}`);
+      }
+    }
+  }
+
+  // 5b. Cloudflare Worker adapter: only imports shared server modules and never Node-only server files
+  {
+    const workerFile = join(ROOT, 'deploy/cloudflare/worker.js');
+    const { deps } = collectDependencies(workerFile);
+    for (const dep of deps) {
+      if (!dep.target) {
+        assert.ok(!nodeOnlyBuiltins.has(dep.spec), `deploy/cloudflare/worker.js must not import Node-only builtin ${dep.spec}`);
+        continue;
+      }
+      assert.ok(
+        dep.target.startsWith('server/') && dep.target !== 'server/node-adapter.js' && dep.target !== 'server/server.js',
+        `deploy/cloudflare/worker.js must only import shared server modules, found ${dep.spec}`,
       );
     }
   }

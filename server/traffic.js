@@ -1,9 +1,18 @@
 import { createHash } from 'node:crypto';
+import { SQL } from './sql.js';
 
 // Empty scope and map IDs keep historical page and shared-map totals readable.
 export const LOCAL_OPEN_SCOPE = '@local_open';
 export const COMMUNITY_SCOPE = '@community';
 export const SAVE_PREFIX = '@sav:';
+
+export function trafficDay(now = Date.now()) {
+  return new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
+}
+
+export function trafficDigest(day, scope, visitor) {
+  return createHash('sha256').update(day + '/' + scope + '/' + visitor).digest('hex');
+}
 
 export function visitScopes(event) {
   if (!event || typeof event.visitor !== 'string' || !/^[a-f0-9]{32}$/.test(event.visitor)) return null;
@@ -24,7 +33,7 @@ export function visitScopes(event) {
   return null;
 }
 
-export function trafficCounter(db) {
+export function ensureTrafficTables(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS traffic_daily (
       day TEXT NOT NULL, map_id TEXT NOT NULL, visitors INTEGER NOT NULL,
@@ -35,19 +44,19 @@ export function trafficCounter(db) {
       PRIMARY KEY(day, map_id, digest)
     ) WITHOUT ROWID;
   `);
-  const clear = db.prepare('DELETE FROM traffic_seen WHERE day < ?');
-  const seen = db.prepare('INSERT OR IGNORE INTO traffic_seen VALUES (?, ?, ?)');
-  const add = db.prepare(`INSERT INTO traffic_daily VALUES (?, ?, ?, 1, ?)
-    ON CONFLICT(day, map_id) DO UPDATE SET visitors = visitors + excluded.visitors,
-    views = views + 1, last_seen = excluded.last_seen`);
+}
+
+export function trafficCounter(db) {
+  ensureTrafficTables(db);
+  const clear = db.prepare(SQL.CLEAR_OLD_TRAFFIC_SEEN);
+  const seen = db.prepare(SQL.INSERT_TRAFFIC_SEEN);
+  const add = db.prepare(SQL.UPSERT_TRAFFIC_DAILY_NODE);
   let activeDay;
-  return function count(visitor, scopes, now = Date.now()) {
-    const day = new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
+  function recordEntries(day, now, entries) {
     db.exec('BEGIN IMMEDIATE');
     try {
       if (activeDay !== day) clear.run(day);
-      for (const scope of scopes) {
-        const digest = createHash('sha256').update(day + '/' + scope + '/' + visitor).digest('hex');
+      for (const { scope, digest } of entries) {
         const { changes } = seen.run(day, scope, digest);
         add.run(day, scope, changes, now);
       }
@@ -57,5 +66,12 @@ export function trafficCounter(db) {
       db.exec('ROLLBACK');
       throw error;
     }
-  };
+  }
+  function count(visitor, scopes, now = Date.now()) {
+    const day = trafficDay(now);
+    const entries = scopes.map(scope => ({ scope, digest: trafficDigest(day, scope, visitor) }));
+    recordEntries(day, now, entries);
+  }
+  count.recordEntries = recordEntries;
+  return count;
 }

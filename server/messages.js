@@ -10,6 +10,7 @@ const messages = {
   "地图数据无法解压或已损坏": "Map data could not be decompressed or is corrupt.",
   "查看器暂不支持这份存档，请选择其他存档。": "This save format is not supported yet. Choose another save.",
   "请刷新页面并重新打开原始存档后再发布。": "Refresh the page and reopen the original save before publishing.",
+  "请重试发布地图": "Retry publishing the map.",
   "找不到请求的内容": "Content not found.",
   "此操作不可用，请刷新页面后重试": "This action is unavailable. Refresh the page and try again.",
   "地图不存在": "Map not found.",
@@ -26,7 +27,9 @@ const messages = {
 };
 
 export function englishError(message) {
-  const limit = /^上传内容过大（上限 (\d+) MB）$/.exec(message);
-  if (limit) return `Upload too large (limit ${limit[1]} MB).`;
+  const uploadLimit = /^上传内容过大（上限 (\d+) MB）$/.exec(message);
+  if (uploadLimit) return `Upload too large (limit ${uploadLimit[1]} MB).`;
+  const inflatedLimit = /^解压后的地图超过 (\d+) MB 发布上限$/.exec(message);
+  if (inflatedLimit) return `The decompressed map exceeds the ${inflatedLimit[1]} MiB publishing limit.`;
   return Object.hasOwn(messages, message) ? messages[message] : message;
 }
