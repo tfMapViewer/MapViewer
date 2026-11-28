@@ -1,3 +1,6 @@
+import { siteLanguageResolver } from '../dist/node/i18n/request-language.js';
+import { englishError } from './messages.js';
+import { payloadErrorText } from '../dist/node/i18n/payload.js';
 import { discovery, robots } from './discovery.js';
 import { trafficCounter, visitScopes } from './traffic.js';
 // TF3 map share server: static files + JSON API. Node >= 22.13, no dependencies.
@@ -21,6 +24,7 @@ const DATA = resolve(env.DATA_DIR || join(ROOT, 'data'));
 const MAX_UPLOAD = Number(env.MAX_UPLOAD_MB || 64) * 1048576;
 const MAX_INFLATED = 256 * 1048576, MAX_THUMB = 600 * 1024;
 const TRUST_PROXY = env.TRUST_PROXY === '1';
+const englishRequest = siteLanguageResolver(env.ENGLISH_HOSTS);
 const ADMIN_TOKEN = env.ADMIN_TOKEN || '';
 const PUBLISH_PER_HOUR = Number(env.PUBLISH_PER_HOUR || 20), VOTES_PER_HOUR = Number(env.VOTES_PER_HOUR || 300);
 
@@ -153,7 +157,7 @@ function voterOf(req, res) {
 function sameOrigin(req) {
   const origin = req.headers.origin;
   if (!origin) return true;
-  try { return new URL(origin).host === (req.headers['x-forwarded-host'] || req.headers.host); } catch { return false; }
+  try { return new URL(origin).host === req.headers.host; } catch { return false; }
 }
 function ownerOk(req, row) {
   const auth = String(req.headers.authorization || '');
@@ -194,7 +198,7 @@ async function publish(req, res) {
   if (!SUPPORTED_VERSIONS.includes(map.version)) throw new HttpError(400, '查看器暂不支持这份存档，请选择其他存档。');
   if (!map.sourceSha256) throw new HttpError(400, '请刷新页面并重新打开原始存档后再发布。');
   const stats = summarize(map);
-  const title = cleanText(meta.title, 60) || cleanText(meta.sourceName, 60).replace(/\.sav$/i, '') || '未命名地图';
+  const title = cleanText(meta.title, 60) || cleanText(meta.sourceName, 60).replace(/\.sav$/i, '') || (englishRequest(req) ? 'Untitled map' : '未命名地图');
   const id = newId(), token = randomBytes(24).toString('base64url');
   const tmp = mapFile(id) + '.tmp';
   await writeFile(tmp, payload);
@@ -275,11 +279,11 @@ async function sendFile(req, res, file, type, cache, info) {
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8', '.png': 'image/png', '.webp': 'image/webp', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json' };
-async function readIndexHtml() {
+async function readIndexHtml(english) {
   try {
-    return await readFile(join(CLIENT, 'index.html'), 'utf8');
+    return await readFile(join(CLIENT, english ? 'index.en.html' : 'index.html'), 'utf8');
   } catch (err) {
-    if (err.code === 'ENOENT' && env.NODE_ENV !== 'production') {
+    if (err.code === 'ENOENT' && !english && env.NODE_ENV !== 'production') {
       return await readFile(join(ROOT, 'index.html'), 'utf8');
     }
     throw err;
@@ -335,19 +339,27 @@ export const server = createServer(async (req, res) => {
     }
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, '此操作不可用，请刷新页面后重试');
+    const https = (TRUST_PROXY && req.headers['x-forwarded-proto'] === 'https') || env.NODE_ENV === 'production';
+    const origin = (https ? 'https://' : 'http://') + req.headers.host;
     if (url.pathname === '/robots.txt') {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-cache' });
-      return res.end(robots);
+      return res.end(robots(origin));
     }
-    if (/^\/sitemap(?:-\d+)?\.xml$/.test(url.pathname) && searchPages.sitemap(res, url.pathname)) return;
+    if (/^\/sitemap(?:-\d+)?\.xml$/.test(url.pathname) && searchPages.sitemap(res, url.pathname, origin)) return;
     if (url.pathname === '/healthz') return send(res, 200, { ok: true });
-    if (url.pathname === '/' || /^\/(m\/[^/]+|local|mine|community)$/.test(url.pathname)) return searchPages.page(res, url, await readIndexHtml());
+    if (url.pathname === '/index.html' || url.pathname === '/index.en.html') url.pathname = '/';
+    if (url.pathname === '/' || /^\/(m\/[^/]+|local|mine|community)$/.test(url.pathname)) {
+      res.setHeader('Vary', 'Cookie');
+      const english = englishRequest(req);
+      return searchPages.page(res, url, await readIndexHtml(english), origin, english);
+    }
     if (await staticFile(req, res, url)) return;
     throw new HttpError(404, '页面不存在');
   } catch (err) {
     const status = err.status || 500;
     if (status === 500) console.error(err);
-    if (!res.headersSent) send(res, status, { error: status === 500 ? '服务器内部错误' : err.message });
+    const message = status === 500 ? '服务器内部错误' : err.message;
+    if (!res.headersSent) send(res, status, { error: englishRequest(req) ? englishError(payloadErrorText(message, true)) : message });
     else res.destroy();
   }
 });

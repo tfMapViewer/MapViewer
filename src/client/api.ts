@@ -1,3 +1,4 @@
+import { ui } from '../viewer/site-language.ts';
 import type { MapSummary, PublicMapRecord } from '../shared/types.ts';
 
 export const $ = <T extends HTMLElement = HTMLElement>(s: string): T => document.querySelector(s) as T;
@@ -46,10 +47,13 @@ export const locale = document.documentElement.lang;
 export const fmtDate = (ms: number | string): string =>
   new Date(ms).toLocaleDateString(locale, { year: 'numeric', month: 'short', day: 'numeric' });
 
+const countLabel = (n: number, singular: string, plural: string): string =>
+  `${n} ${n === 1 ? singular : plural}`;
+
 export const statLine = (s: MapSummary): string =>
-  `${s.cities} 座城市 · ${s.industries} 处产业`
-  + (s.railStations ? ` · ${s.railStations} 座火车站` : '')
-  + (s.airports ? ` · ${s.airports} 座机场` : '');
+  ui(`${s.cities} 座城市 · ${s.industries} 处产业`, `${countLabel(s.cities, 'city', 'cities')} · ${countLabel(s.industries, 'industry', 'industries')}`)
+  + (s.railStations ? ui(` · ${s.railStations} 座火车站`, ` · ${countLabel(s.railStations, 'train station', 'train stations')}`) : '')
+  + (s.airports ? ui(` · ${s.airports} 座机场`, ` · ${countLabel(s.airports, 'airport', 'airports')}`) : '');
 
 export interface ApiError extends Error {
   status: number;
@@ -70,7 +74,7 @@ export async function api<T>(path: string, opts: ApiRequestOptions = {}): Promis
   const data = res.headers.get('content-type')?.includes('json') ? await res.json() : null;
   if (!res.ok) {
     throw Object.assign(
-      new Error((data as { error?: string } | null)?.error || '请求失败（' + res.status + '）'),
+      new Error((data as { error?: string } | null)?.error || ui(`请求失败（${res.status}）`, `Request failed (${res.status})`)),
       { status: res.status },
     ) as ApiError;
   }
@@ -102,7 +106,7 @@ export const ownerHeaders = (id: string): Record<string, string> => ({
 });
 
 export function validTitle(input: HTMLInputElement): boolean {
-  input.setCustomValidity(input.value.trim() ? '' : '请输入地图标题。');
+  input.setCustomValidity(input.value.trim() ? '' : ui('请输入地图标题。', 'Enter a map title.'));
   return input.reportValidity();
 }
 
@@ -124,7 +128,7 @@ export function overlay(
   retry.dataset.action = error && errorOpts?.reload ? 'reload' : 'retry';
   if (error) {
     $('#ov-actions [data-open-save]').hidden = errorOpts?.canChooseSave === false;
-    retry.textContent = errorOpts?.retryLabel || '重试';
+    retry.textContent = errorOpts?.retryLabel || ui('重试', 'Retry');
   }
   $('#ov-choices').hidden = $('#ov-cancel').hidden = true;
   $('#overlay').hidden = text == null;
@@ -140,11 +144,11 @@ export function overlay(
 }
 
 export function voteButtons(m: PublicMapRecord, onChange?: (m: PublicMapRecord) => void): HTMLElement {
-  if (!m.listed) return h('span', { class: 'muted' }, '仅链接可见');
+  if (!m.listed) return h('span', { class: 'muted' }, ui('仅链接可见', 'Unlisted'));
   const box = h('span', { class: 'votes' });
   const draw = () => box.replaceChildren(
-    h('button', { class: 'vote up' + (m.myVote === 1 ? ' on' : ''), title: '赞', onclick: () => cast(1) }, '▲ ' + m.up),
-    h('button', { class: 'vote down' + (m.myVote === -1 ? ' on' : ''), title: '踩', onclick: () => cast(-1) }, '▼ ' + m.down),
+    h('button', { class: 'vote up' + (m.myVote === 1 ? ' on' : ''), title: ui('赞', 'Upvote'), onclick: () => cast(1) }, '▲ ' + m.up),
+    h('button', { class: 'vote down' + (m.myVote === -1 ? ' on' : ''), title: ui('踩', 'Downvote'), onclick: () => cast(-1) }, '▼ ' + m.down),
   );
   async function cast(v: 1 | -1): Promise<void> {
     try {
@@ -152,7 +156,7 @@ export function voteButtons(m: PublicMapRecord, onChange?: (m: PublicMapRecord) 
       draw();
       onChange?.(m);
     } catch (e: unknown) {
-      toast(e instanceof Error ? e.message : '操作失败');
+      toast(e instanceof Error ? e.message : ui('操作失败', 'Action failed'));
     }
   }
   draw();
@@ -168,10 +172,10 @@ export function ownerControls(
     try {
       Object.assign(m, await api<PublicMapRecord>('/api/maps/' + m.id, { method: 'PATCH', json: changes, headers: ownerHeaders(m.id) }));
       refresh();
-      toast('已保存');
+      toast(ui('已保存', 'Saved'));
       return true;
     } catch (err: unknown) {
-      toast(err instanceof Error ? err.message : '保存失败');
+      toast(err instanceof Error ? err.message : ui('保存失败', 'Could not save changes'));
       return false;
     }
   }
@@ -191,36 +195,36 @@ export function ownerControls(
           const cancel = $<HTMLButtonElement>('#cancel-edit');
           if (save.disabled || !validTitle(titleInput)) return;
           save.disabled = cancel.disabled = true;
-          save.textContent = '正在保存…';
+          save.textContent = ui('正在保存…', 'Saving…');
           try {
             if (await patch({ title: titleInput.value.trim(), author: authorInput.value.trim() })) {
               (form.closest('dialog') as HTMLDialogElement).close();
             }
           } finally {
             save.disabled = cancel.disabled = false;
-            save.textContent = '保存';
+            save.textContent = ui('保存', 'Save');
           }
         };
         (form.closest('dialog') as HTMLDialogElement).showModal();
       },
-    }, '编辑'),
-    h('button', { class: 'btn', onclick: () => patch({ listed: !m.listed }) }, m.listed ? '从社区撤下' : '在社区展示'),
+    }, ui('编辑', 'Edit')),
+    h('button', { class: 'btn', onclick: () => patch({ listed: !m.listed }) }, m.listed ? ui('从社区撤下', 'Unlist') : ui('在社区展示', 'List in community')),
     h('button', {
       class: 'btn danger',
       onclick: async () => {
-        if (!confirm(`确定删除“${m.title}”？分享链接将失效，且无法恢复。`)) return;
+        if (!confirm(ui(`确定删除“${m.title}”？分享链接将失效，且无法恢复。`, `Delete “${m.title}”? Its share link will stop working. This cannot be undone.`))) return;
         try {
           await api('/api/maps/' + m.id, { method: 'DELETE', headers: ownerHeaders(m.id) });
         } catch (e: unknown) {
           if ((e as ApiError)?.status !== 404) {
-            toast(e instanceof Error ? e.message : '删除失败');
+            toast(e instanceof Error ? e.message : ui('删除失败', 'Could not delete map'));
             return;
           }
         }
         mine.remove(m.id);
-        toast('已删除');
+        toast(ui('已删除', 'Map deleted'));
         navigate('/mine');
       },
-    }, '删除'),
+    }, ui('删除', 'Delete')),
   ];
 }

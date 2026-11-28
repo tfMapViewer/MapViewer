@@ -1,3 +1,6 @@
+import { englishReaderMessage } from '../i18n/reader.ts';
+import { payloadErrorText } from '../i18n/payload.ts';
+import { englishSite, ui } from './site-language.ts';
 import { openedLocalSave, pageVisit, viewedMap } from '../client/traffic.ts';
 import {
   $,
@@ -52,7 +55,10 @@ export interface ViewerHost {
   route(): void;
   getViewingTicket(): number;
   openSave(input: SaveInput, callbacks: SaveLoadCallbacks): SaveLoadTask;
+  applyLanguage(lang: string): void;
 }
+
+export type LanguageChangeDecision = 'ready' | 'deferred' | 'blocked';
 
 export interface ViewerController {
   confirmReplaceLocal(): boolean;
@@ -60,6 +66,7 @@ export interface ViewerController {
   renderLocal(): void;
   renderShared(id: string, ticket: number, metaPromise: Promise<PublicMapRecord>): Promise<void>;
   onRouteChange(path: string): void;
+  prepareLanguageChange(selected: string): LanguageChangeDecision;
   canResumeLocal(): boolean;
   resumeLocal(): void;
   retryLocal(): boolean;
@@ -75,6 +82,16 @@ interface LocalDraftState {
   author: string;
   listed: boolean;
   coverSource: string;
+  controls?: Record<string, string | boolean>;
+  panel?: string;
+  metaExpanded?: boolean;
+}
+
+interface SharedReloadState {
+  id: string;
+  controls: Record<string, string | boolean>;
+  panel?: string;
+  metaExpanded?: boolean;
 }
 
 interface LocalHistoryState {
@@ -84,6 +101,7 @@ interface LocalHistoryState {
   snapshot?: MapSnapshot;
   payload?: Blob;
   uploadCover?: Blob | null;
+  draft?: LocalDraftState;
 }
 
 interface CancelTarget {
@@ -119,7 +137,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
   const markerModes: Record<string, MarkerDisplayMode> = {};
 
   for (const select of $$<HTMLSelectElement>('[data-markers]')) {
-    for (const [label, value] of [['放大后显示', 'auto'], ['总览显示图标', 'overview'], ['隐藏', 'hidden']] as const) {
+    for (const [label, value] of [[ui('放大后显示', 'Show when zoomed in'), 'auto'], [ui('总览显示图标', 'Show icons in overview'), 'overview'], [ui('隐藏', 'Hide'), 'hidden']] as const) {
       select.add(new Option(label, value));
     }
     const key = select.dataset.markers!;
@@ -131,7 +149,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
   }
 
   const dictionaryReady: Promise<ResourceDictionary | null> = loadResourceLanguage(locale.replace('-', '_')).catch(() => {
-    toast('地图译名加载失败，可刷新页面重试');
+    toast(ui('地图译名加载失败，可刷新页面重试', 'Could not load map labels. Refresh the page to try again.'));
     return null;
   });
 
@@ -160,7 +178,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       }
     },
     onZoom: (zoom, interval) => {
-      $('#contour-key').textContent = `相对水面 · 等高距 ${interval} 米 · 每 ${interval * 5} 米加粗`;
+      $('#contour-key').textContent = ui(`相对水面 · 等高距 ${interval} 米 · 每 ${interval * 5} 米加粗`, `Relative to water level · ${interval} m contours · bold every ${interval * 5} m`);
       const maxMetres = 90 / zoom;
       const unit = 10 ** Math.floor(Math.log10(maxMetres));
       const metres = ([5, 2, 1].find(n => n * unit <= maxMetres) || 1) * unit;
@@ -182,17 +200,19 @@ export function createViewerController(host: ViewerHost): ViewerController {
     const info = $('#info');
     clearTimeout(infoTimer);
     if (!p) { info.textContent = ''; return; }
-    const coordinates = `坐标 (${Math.round(p.x)}, ${Math.round(p.y)}) 米`;
+    const coordinates = ui(`坐标 (${Math.round(p.x)}, ${Math.round(p.y)}) 米`, `Coordinates (${Math.round(p.x)}, ${Math.round(p.y)}) m`);
     if (p.depth != null) {
-      info.textContent = `水深约 ${p.depth.toFixed(1)} 米 · ${coordinates}`;
+      info.textContent = ui(`水深约 ${p.depth.toFixed(1)} 米 · ${coordinates}`, `Water depth approx. ${p.depth.toFixed(1)} m · ${coordinates}`);
       return;
     }
-    const kind = p.city ? '城市' + (p.buildings ? ` · ${p.buildings} 栋建筑` : '') : facilityKind(p);
+    const kind = p.city
+      ? ui('城市', 'City') + (p.buildings ? ui(` · ${p.buildings} 栋建筑`, ` · ${p.buildings} ${p.buildings === 1 ? 'building' : 'buildings'}`) : '')
+      : facilityKind(p);
     info.textContent = [...new Set([p.name, p.missionName, p.typeName, kind, coordinates].filter(Boolean))].join(' · ');
   }
 
   const climateSelect = $<HTMLSelectElement>('#climate');
-  for (const [id, { label }] of Object.entries(climates)) climateSelect.add(new Option(label, id));
+  for (const [id, { label }] of Object.entries(climates)) climateSelect.add(new Option(ui(label, id[0].toUpperCase() + id.slice(1)), id));
   climateSelect.value = view.climate;
   climateSelect.onchange = e => { view.setClimate((e.target as HTMLSelectElement).value); updateTerrainKeys(); };
   $<HTMLSelectElement>('#industry-style').onchange = e => view.setIndustryStyle((e.target as HTMLSelectElement).value);
@@ -215,9 +235,9 @@ export function createViewerController(host: ViewerHost): ViewerController {
     buttons.forEach(b => { b.disabled = true; });
     const caption = button.textContent;
     const whole = exportArea().value === 'whole', resolution = Number(exportMetresPerPixel().value);
-    button.textContent = '正在导出…';
+    button.textContent = ui('正在导出…', 'Exporting…');
     const format = button.value || exportFormat().value;
-    const name = ($('#v-title').textContent || '').replace(/\.sav$/i, '').replace(/[\/:*?"<>|\\]/g, '_').trim() || '狂热运输3地图';
+    const name = ($('#v-title').textContent || '').replace(/\.sav$/i, '').replace(/[\/:*?"<>|\\]/g, '_').trim() || ui('狂热运输3地图', 'Transport Fever 3 map');
     try {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const blob = await view.exportImage(format, whole, resolution);
@@ -229,7 +249,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       $<HTMLDetailsElement>('#export').open = false;
     } catch (err: unknown) {
-      toast((err instanceof Error && err.message) || '图片导出失败，请重试。');
+      toast((err instanceof Error && err.message) || ui('图片导出失败，请重试。', 'Image export failed. Try again.'));
     } finally {
       button.textContent = caption;
       buttons.forEach(b => { b.disabled = false; });
@@ -245,7 +265,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     displayedAngle = view.angle;
     for (const option of exportMetresPerPixel().options) {
       const { width, height } = wholeMapSize(view.map!.terrain, Number(option.value), view.angle);
-      option.textContent = option.value + ' 米/像素 · ' + width + ' × ' + height;
+      option.textContent = option.value + ui(' 米/像素 · ', ' m/pixel · ') + width + ' × ' + height;
     }
     return true;
   }
@@ -273,18 +293,18 @@ export function createViewerController(host: ViewerHost): ViewerController {
     key.replaceChildren(h('span', {}, title), ...stops.map(([metres, color], i) => {
       const swatch = h('i', { 'aria-hidden': 'true' });
       swatch.style.backgroundColor = color;
-      return h('span', {}, swatch, metres + (i === stops.length - 1 ? '+ 米' : ' 米'));
+      return h('span', {}, swatch, metres + (i === stops.length - 1 ? ui('+ 米', '+ m') : ui(' 米', ' m')));
     }));
   }
 
   function updateTerrainKeys(): void {
     if (!view.map) return;
-    paintKey($('#elevation-key'), '陆地 · 高出水面', view.elevation.stops);
+    paintKey($('#elevation-key'), ui('陆地 · 高出水面', 'Land elevation above water'), view.elevation.stops);
     const key = $('#depth-key'), input = layerBox('depth');
     input.disabled = !view.map.terrain.depthDm;
     key.hidden = !input.disabled && !view.bathymetry;
-    if (input.disabled) key.textContent = '此地图未保存水深数据';
-    else if (view.bathymetry) paintKey(key, '水深', view.bathymetry.stops);
+    if (input.disabled) key.textContent = ui('此地图未保存水深数据', 'No water depths recorded for this map');
+    else if (view.bathymetry) paintKey(key, ui('水深', 'Water depth'), view.bathymetry.stops);
   }
 
   const industryKindSelect = $<HTMLSelectElement>('#industryKind');
@@ -311,7 +331,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     for (const panel of popovers) panel.open = false;
   }
   document.addEventListener('pointerdown', e => {
-    if (!(e.target as Element | null)?.closest('.map-popover')) closePopovers();
+    if (!(e.target as Element | null)?.closest('.map-popover, #site-language')) closePopovers();
   });
   $('#viewer').addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
@@ -329,19 +349,19 @@ export function createViewerController(host: ViewerHost): ViewerController {
     );
     const cards = menuAssets(infrastructure, filters).map(asset => {
       const period = [
-        asset.yearFrom && asset.yearFrom > 0 && `${asset.yearFrom} 年起`,
-        asset.yearTo && asset.yearTo > 0 && `至 ${asset.yearTo} 年前`,
-      ].filter(Boolean).join('，');
-      const initialLabel = asset.initialModule ? infrastructure[asset.initialModule]?.label : undefined;
+        asset.yearFrom && asset.yearFrom > 0 && ui(`${asset.yearFrom} 年起`, `from ${asset.yearFrom}`),
+        asset.yearTo && asset.yearTo > 0 && ui(`至 ${asset.yearTo} 年前`, `before ${asset.yearTo}`),
+      ].filter(Boolean).join(ui('，', ', '));
+      const initialLabel = asset.initialModule && infrastructure[asset.initialModule] ? infrastructureLabel(infrastructure[asset.initialModule], view.dictionary) : undefined;
       return h(
         'div',
         {},
         h('img', { src: asset.plan, alt: '', loading: 'lazy' }),
-        h('span', {}, infrastructureLabel(asset), h('small', {}, period)),
-        initialLabel ? h('small', { class: 'initial-module' }, '初始模块 · ' + initialLabel) : null,
+        h('span', {}, infrastructureLabel(asset, view.dictionary), h('small', {}, period)),
+        initialLabel ? h('small', { class: 'initial-module' }, ui('初始模块 · ', 'Initial module · ') + initialLabel) : null,
       );
     });
-    infraMenu.querySelector('.infra-list')!.replaceChildren(...(cards.length ? cards : ['没有符合条件的设施']));
+    infraMenu.querySelector('.infra-list')!.replaceChildren(...(cards.length ? cards : [ui('没有符合条件的设施', 'No facilities match these filters')]));
   }
   infraMenu.addEventListener('toggle', () => { void updateInfraMenu(); });
   infraMenu.addEventListener('input', () => { void updateInfraMenu(); });
@@ -359,21 +379,21 @@ export function createViewerController(host: ViewerHost): ViewerController {
     if (at) view.setCamera(+at[1], +at[2], +at[3], Number(at[4] || 0));
     updatePlaceMenus('');
     const info = $('#info');
-    info.textContent = '点选城市、设施或水域可查看信息，放大可看建筑细节';
+    info.textContent = ui('点选城市、设施或水域可查看信息，放大可看建筑细节', 'Select a city, facility, or body of water for details. Zoom in to see buildings.');
     clearTimeout(infoTimer);
     infoTimer = setTimeout(() => {
-      if (info.textContent === '点选城市、设施或水域可查看信息，放大可看建筑细节') info.textContent = '';
+      if (info.textContent === ui('点选城市、设施或水域可查看信息，放大可看建筑细节', 'Select a city, facility, or body of water for details. Zoom in to see buildings.')) info.textContent = '';
     }, 5000);
   }
 
   function updatePlaceMenus(industry: string): void {
-    placesSelect.replaceChildren(new Option(view.map!.cities.length ? '定位城市或设施' : '定位设施', ''));
+    placesSelect.replaceChildren(new Option(view.map!.cities.length ? ui('定位城市或设施', 'Find a city or facility') : ui('定位设施', 'Find a facility'), ''));
     const groups: [string, (p: MapPoint) => unknown][] = [
-      ['城市', p => p.city],
-      ['车站、港口与机场', p => p.station],
-      ['产业', p => p.industry],
-      ['地标', p => p.landmark],
-      ['其他设施', p => !p.landmark && !p.city && !p.industry && !p.station],
+      [ui('城市', 'Cities'), p => p.city],
+      [ui('车站、港口与机场', 'Stations, ports, and airports'), p => p.station],
+      [ui('产业', 'Industries'), p => p.industry],
+      [ui('地标', 'Landmarks'), p => p.landmark],
+      [ui('其他设施', 'Other facilities'), p => !p.landmark && !p.city && !p.industry && !p.station],
     ];
     const coll = new Intl.Collator(locale);
     for (const [label, test] of groups) {
@@ -386,9 +406,9 @@ export function createViewerController(host: ViewerHost): ViewerController {
         const name = p.missionName && p.missionName !== p.name ? p.name + ' · ' + p.missionName : p.name;
         return new Option(name, String(i));
       });
-      placesSelect.append(h('optgroup', { label: `${label}（${items.length}）` }, options));
+      placesSelect.append(h('optgroup', { label: ui(`${label}（${items.length}）`, `${label} (${items.length})`) }, options));
     }
-    industryKindSelect.replaceChildren(new Option('全部产业', ''));
+    industryKindSelect.replaceChildren(new Option(ui('全部产业', 'All industries'), ''));
     const types = new Map(
       view.points
         .filter((p): p is MapPoint & { industry: string } => !!p.industry)
@@ -404,10 +424,13 @@ export function createViewerController(host: ViewerHost): ViewerController {
   let local: LocalSession | null = null;
   let activeLoad: SaveLoadTask | null = null;
 
+  let pendingPublications = 0;
+  let pendingLanguage: string | null = null;
+
   function confirmReplaceLocal(): boolean {
     if (local && !local.remote && !local.published) {
-      if (local.map && !confirm('打开其他存档会替换当前未发布的预览。继续吗？')) return false;
-      if (activeLoad && !local.choices && !confirm('正在读取当前存档。停止读取并打开其他存档吗？')) return false;
+      if (local.map && !confirm(ui('打开其他存档会替换当前未发布的预览。继续吗？', 'Replace the current unpublished preview with another save?'))) return false;
+      if (activeLoad && !local.choices && !confirm(ui('正在读取当前存档。停止读取并打开其他存档吗？', 'Stop reading this save and open another one?'))) return false;
     }
     return true;
   }
@@ -456,7 +479,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       cancelTarget,
       map: null,
       published: null,
-      status: [remote ? '正在获取 Mod Hub 存档' : '正在打开存档', null],
+      status: [remote ? ui('正在获取 Mod Hub 存档', 'Fetching Mod Hub save') : ui('正在打开存档', 'Opening save'), null],
     };
     if (!remote) window.addEventListener('beforeunload', warnBeforeUnload);
     host.navigate('/local', location.pathname === '/local', { id });
@@ -482,7 +505,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
         if (activeLoad !== task || local !== session) return;
         window.removeEventListener('beforeunload', warnBeforeUnload);
         local.choices = choices;
-        report('请选择要预览的存档', null);
+        report(ui('请选择要预览的存档', 'Choose a save to preview'), null);
         if (location.pathname === '/local') renderLocal();
       },
       onProgress(progress: string, fraction: number | null) {
@@ -493,7 +516,10 @@ export function createViewerController(host: ViewerHost): ViewerController {
         if (activeLoad !== task || local !== session) return;
         activeLoad = null;
         local.cancelTarget = null;
-        report('读取失败：' + error, null, true);
+        const text = englishSite
+          ? (/^Could not /i.test(error) ? error : 'Could not open save: ' + error)
+          : '读取失败：' + error;
+        report(text, null, true);
       },
       onResult(map: MapData, snapshot?: MapSnapshot) {
         if (activeLoad !== task || local !== session) return;
@@ -517,9 +543,90 @@ export function createViewerController(host: ViewerHost): ViewerController {
 
   // The preview Blob belongs to this browser history entry, including across reloads.
   // Keep frequent camera and form edits separate from the map-sized snapshot.
+  const SHARED_RELOAD_KEY = 'tf3.reload.shared';
+  const LOCAL_RELOAD_KEY = 'tf3.reload.local';
+  const viewControls = $$<HTMLInputElement | HTMLSelectElement>(
+    '[data-layer], [data-markers], #industryKind, #climate, #industry-style, #export-form select, #infra-menu [name], #share-camera',
+  );
+  function controlKey(control: HTMLInputElement | HTMLSelectElement): string {
+    return control.id || control.dataset.layer || control.name;
+  }
+  function snapshotControls(): Record<string, string | boolean> {
+    return Object.fromEntries(viewControls.map(control => [
+      controlKey(control),
+      control instanceof HTMLInputElement && control.type === 'checkbox' ? control.checked : control.value,
+    ]));
+  }
+  function restoreControls(controls?: Record<string, string | boolean>): void {
+    if (!controls) return;
+    for (const control of viewControls) {
+      if (control.disabled && !control.closest('#marker-options')) continue;
+      const key = controlKey(control);
+      if (!Object.hasOwn(controls, key)) continue;
+      const value = controls[key];
+      if (typeof value === 'boolean' && control instanceof HTMLInputElement) {
+        if (control.checked === value) continue;
+        control.checked = value;
+      } else if (typeof value === 'string' && control.value !== value) {
+        if (control instanceof HTMLSelectElement && ![...control.options].some(option => option.value === value)) continue;
+        control.value = value;
+      } else continue;
+      control.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    // Restoring #industryKind triggers its onchange which checks the industry layer; re-apply explicit industry state.
+    if (typeof controls.industry === 'boolean' && layerBox('industry').checked !== controls.industry) {
+      layerBox('industry').checked = controls.industry;
+      view.draw();
+    }
+  }
+  function restoreMetaExpanded(expanded?: boolean): void {
+    const button = $('#meta-toggle');
+    const isExpanded = Boolean(expanded);
+    button.setAttribute('aria-expanded', String(isExpanded));
+    button.textContent = isExpanded ? ui('收起', 'Collapse') : ui('详情', 'Details');
+  }
+  function saveSharedReloadState(id: string): void {
+    const state: SharedReloadState = {
+      id,
+      controls: snapshotControls(),
+      panel: popovers.find(p => p.open)?.id,
+      metaExpanded: $('#meta-toggle').getAttribute('aria-expanded') === 'true',
+    };
+    try { sessionStorage.setItem(SHARED_RELOAD_KEY, JSON.stringify(state)); } catch {}
+  }
+  function consumeSharedReloadState(id: string): SharedReloadState | null {
+    try {
+      const raw = sessionStorage.getItem(SHARED_RELOAD_KEY);
+      if (!raw) return null;
+      sessionStorage.removeItem(SHARED_RELOAD_KEY);
+      const parsed = JSON.parse(raw) as SharedReloadState;
+      return parsed?.id === id ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  function saveLocalReloadPanel(id: string, panel?: string): void {
+    try {
+      if (panel) sessionStorage.setItem(LOCAL_RELOAD_KEY, JSON.stringify({ id, panel }));
+      else sessionStorage.removeItem(LOCAL_RELOAD_KEY);
+    } catch {}
+  }
+  function consumeLocalReloadPanel(id: string): string | undefined {
+    try {
+      const raw = sessionStorage.getItem(LOCAL_RELOAD_KEY);
+      if (!raw) return undefined;
+      sessionStorage.removeItem(LOCAL_RELOAD_KEY);
+      const parsed = JSON.parse(raw) as { id?: string; panel?: string };
+      return parsed?.id === id ? parsed.panel : undefined;
+    } catch {
+      return undefined;
+    }
+  }
   function rememberLocalView(): void {
     if (!local?.map || local.map !== view.map || location.pathname !== '/local') return;
     const state: LocalDraftState = {
+      controls: snapshotControls(),
+      metaExpanded: $('#meta-toggle').getAttribute('aria-expanded') === 'true',
       angle: view.angle,
       camera: view.framing || [view.cx, view.cy, view.z],
       title: publishTitle.value,
@@ -530,6 +637,13 @@ export function createViewerController(host: ViewerHost): ViewerController {
     local.draft = state;
     if (local.saved) try { sessionStorage.setItem('tf3.view.' + local.id, JSON.stringify(state)); } catch {}
   }
+  for (const control of viewControls) {
+    control.addEventListener('change', () => { if (location.pathname === '/local') rememberLocalView(); });
+    if (control instanceof HTMLInputElement && control.type !== 'checkbox') {
+      control.addEventListener('input', () => { if (location.pathname === '/local') rememberLocalView(); });
+    }
+  }
+  $('#meta-toggle').addEventListener('click', () => { if (location.pathname === '/local') rememberLocalView(); });
   publishForm.addEventListener('input', rememberLocalView);
 
   function saveLocalEntry(): void {
@@ -544,7 +658,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
         return;
       } catch { /* The current browser may limit session history storage. */ }
     }
-    toast('浏览器未能保存预览，刷新后需要重新选择存档。');
+    toast(ui('浏览器未能保存预览，刷新后需要重新选择存档。', 'Your browser could not store this preview. Choose the save again after refreshing.'));
   }
 
   async function restoreLocal(entry: LocalHistoryState | null): Promise<void> {
@@ -553,15 +667,20 @@ export function createViewerController(host: ViewerHost): ViewerController {
     local = null;
     if (!entry?.snapshot && !(entry?.payload instanceof Blob)) {
       host.navigate('/', true);
-      toast('没有可恢复的本地预览，请重新选择存档。', 6000);
+      toast(ui('没有可恢复的本地预览，请重新选择存档。', 'No local preview to restore. Choose your save again.'), 6000);
       return;
     }
-    const { id, name = '本地预览', modhubUrl } = entry;
+    const { id, name = ui('本地预览', 'Local preview'), modhubUrl } = entry;
+    if (entry.draft && location.pathname === '/local') {
+      const { draft: _consumed, ...cleanEntry } = entry;
+      try { history.replaceState(cleanEntry, ''); } catch {}
+    }
     const current: LocalSession = local = {
       id,
       name,
       snapshot: entry.snapshot,
       payload: entry.payload,
+      draft: entry.draft,
       uploadCover: entry.uploadCover,
       saved: true,
       remote: !!modhubUrl,
@@ -569,7 +688,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       input: { modhubUrl },
       map: null,
       published: null,
-      status: ['正在恢复本地预览', null],
+      status: [ui('正在恢复本地预览', 'Restoring local preview'), null],
     };
     publishForm.reset();
     publishTitle.setCustomValidity('');
@@ -587,7 +706,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
         local = null;
         if (location.pathname === '/local') {
           host.navigate('/', true);
-          toast('本地预览无法恢复，请重新选择存档。', 6000);
+          toast(ui('本地预览无法恢复，请重新选择存档。', 'Could not restore the local preview. Choose your save again.'), 6000);
         }
       }
       return;
@@ -597,7 +716,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
 
   function readingNotes(map: MapData | null): HTMLElement[] {
     return map?.warnings?.length
-      ? [h('details', {}, h('summary', {}, '地图读取提示'), map.warnings.map(w => h('p', { class: 'warn' }, w)))]
+      ? [h('details', {}, h('summary', {}, ui('地图读取提示', 'Loading notes')), map.warnings.map(w => h('p', { class: 'warn' }, englishSite ? englishReaderMessage(w) : w)))]
       : [];
   }
 
@@ -612,12 +731,12 @@ export function createViewerController(host: ViewerHost): ViewerController {
       return;
     }
     host.showPage('viewer');
-    document.title = local.name.replace(/\.sav$/i, '') + ' · 本地预览 · 狂热运输3存档查看器';
+    document.title = local.name.replace(/\.sav$/i, '') + ui(' · 本地预览 · 狂热运输3存档查看器', ' · Local preview · Transport Fever 3 Save Viewer');
     $('#v-title').textContent = local.name;
     $('#share').hidden = true;
     $('#v-actions').replaceChildren();
     if (!local.map) {
-      $('#v-meta').textContent = local.remote ? 'Mod Hub 预览' : '本地预览 · 尚未发布';
+      $('#v-meta').textContent = local.remote ? ui('Mod Hub 预览', 'Mod Hub preview') : ui('本地预览 · 尚未发布', 'Local preview · Unpublished');
       publishDetails.hidden = true;
       view.map = null;
       view.draw();
@@ -625,7 +744,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       $('#ov-cancel').hidden = !local.cancelTarget;
       if (local.choices) {
         const picker = $<HTMLSelectElement>('#ov-choices');
-        picker.replaceChildren(new Option('选择存档…', ''), ...local.choices.map((name, i) => new Option(name, String(i))));
+        picker.replaceChildren(new Option(ui('选择存档…', 'Choose a save…'), ''), ...local.choices.map((name, i) => new Option(name, String(i))));
         picker.hidden = $('#ov-cancel').hidden = false;
         $('#ov-bar').hidden = true;
       }
@@ -634,42 +753,55 @@ export function createViewerController(host: ViewerHost): ViewerController {
     overlay();
     const s = summarize(local.map);
     $('#v-meta').replaceChildren(
-      (local.remote ? 'Mod Hub 预览' : '本地预览')
-        + (s.date ? ` · 游戏日期 ${fmtDate(s.date + 'T12:00:00')}` : '')
+      (local.remote ? ui('Mod Hub 预览', 'Mod Hub preview') : ui('本地预览', 'Local preview'))
+        + (s.date ? ui(` · 游戏日期 ${fmtDate(s.date + 'T12:00:00')}`, ` · Game date ${fmtDate(s.date + 'T12:00:00')}`) : '')
         + ` · ${statLine(s)} · ${s.widthKm}×${s.heightKm} km`,
       ...readingNotes(local.map),
     );
     if (view.map !== local.map) {
       const largest = local.map.cities.reduce((best, city) => !best || city.buildings > best.buildings ? city : best, null as (typeof local.map.cities)[number] | null);
-      publishTitle.value ||= [largest?.name || '交通地图', s.date?.slice(0, 4)].filter(Boolean).join(' · ');
-      let state = local.draft;
+      publishTitle.value ||= [largest?.name || ui('交通地图', 'Transport map'), s.date?.slice(0, 4)].filter(Boolean).join(' · ');
+      let sessionDraft: LocalDraftState | null = null;
       try {
         publishAuthor.value ||= localStorage.getItem('tf3.author') || '';
-        state ||= JSON.parse(sessionStorage.getItem('tf3.view.' + local.id) || 'null') as LocalDraftState | undefined;
+        sessionDraft = JSON.parse(sessionStorage.getItem('tf3.view.' + local.id) || 'null') as LocalDraftState | null;
       } catch { /* The map remains usable if browser storage is disabled. */ }
+      const state = sessionDraft ?? local.draft;
+      const reopenPanel = consumeLocalReloadPanel(local.id) ?? local.draft?.panel;
       showMap(local.map);
       if (state) {
         publishTitle.value = state.title;
         publishAuthor.value = state.author;
         publishListed.checked = state.listed;
-        coverSource.value = state.coverSource === 'view' || (state.coverSource === 'upload' && local.uploadCover)
+        coverSource.value = state.coverSource === 'view' || state.coverSource === 'upload'
           ? state.coverSource : 'whole';
+        restoreControls(state.controls);
+        restoreMetaExpanded(state.metaExpanded);
         view.angle = normalizeAngle(state.angle ?? (state.turns ?? 0) * 90);
         updateOrientation();
         if (Array.isArray(state.camera)) view.setCamera(...state.camera);
         else if (state.camera === 'cover' || state.camera === 'contain') view.fit(state.camera);
       }
       if (!local.saved) saveLocalEntry();
+      publishDetails.hidden = local.remote;
+      if (reopenPanel) {
+        const panel = popovers.find(p => p.id === reopenPanel && !p.hidden);
+        if (panel) {
+          if (panel === publishDetails && coverSource.value === 'view') view.paint();
+          panel.open = true;
+        }
+      }
+      rememberLocalView();
     }
     publishDetails.hidden = local.remote;
     if (local.remote) {
       const modhubUrl = local.input && 'modhubUrl' in local.input ? local.input.modhubUrl : undefined;
       if (modhubUrl) {
-        $('#v-actions').append(h('a', { class: 'btn modhub-source', href: modhubUrl, target: '_blank', rel: 'noopener' }, '前往 Mod Hub 原页分享'));
+        $('#v-actions').append(h('a', { class: 'btn modhub-source', href: modhubUrl, target: '_blank', rel: 'noopener' }, ui('前往 Mod Hub 原页分享', 'Share on Mod Hub')));
       }
       return;
     }
-    $('#publish-note').textContent = '只上传解析后的地图数据，不上传原始存档。';
+    $('#publish-note').textContent = ui('只上传解析后的地图数据，不上传原始存档。', 'Only the extracted map data will be uploaded. Your original save stays on this device.');
   }
 
   let coverTimer: ReturnType<typeof setTimeout> | undefined;
@@ -695,7 +827,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     $('#cover-upload').hidden = !uploading;
     publishButton.disabled = true;
     status.hidden = false;
-    status.textContent = '正在生成封面…';
+    status.textContent = ui('正在生成封面…', 'Generating cover…');
     if (!current?.map || current.map !== view.map) return;
     if (uploading && file) {
       current.uploadCover = null;
@@ -704,7 +836,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       }
     }
     if (uploading && !file && !current.uploadCover) {
-      status.textContent = '请选择一张 PNG、JPEG 或 WebP 图片。';
+      status.textContent = ui('请选择一张 PNG、JPEG 或 WebP 图片。', 'Choose a PNG, JPEG, or WebP image.');
       return;
     }
     try {
@@ -727,7 +859,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       publishButton.disabled = !!current.publishing;
       rememberLocalView();
     } catch (err: unknown) {
-      if (version === coverVersion) status.textContent = (err instanceof Error && err.message) || '无法生成封面，请重新选择。';
+      if (version === coverVersion) status.textContent = (err instanceof Error && err.message) || ui('无法生成封面，请重新选择。', 'Could not generate the cover. Choose another image or view.');
     }
   }
 
@@ -756,10 +888,13 @@ export function createViewerController(host: ViewerHost): ViewerController {
       sourceName,
     }));
     const note = (text: string) => { if (local === current) $('#publish-note').textContent = text; };
+    let publishedOk = false;
     current.publishing = true;
+    pendingPublications++;
+    window.addEventListener('beforeunload', warnBeforeUnload);
     btn.disabled = coverSource.disabled = coverFileInput.disabled = true;
     try {
-      note('正在打包地图数据…');
+      note(ui('正在打包地图数据…', 'Packing map data…'));
       const payload = await encodeMap(current.map, { sourceName });
       const head = new DataView(new ArrayBuffer(4));
       const parts: BlobPart[] = [];
@@ -768,14 +903,13 @@ export function createViewerController(host: ViewerHost): ViewerController {
       payloadCopy.set(payload);
       head.setUint32(0, thumb.size, true); parts.push(new Uint8Array(head.buffer.slice(0)), thumb, payloadCopy);
       const body = new Blob(parts);
-      note(`正在上传 ${fmtBytes(body.size)}…`);
+      note(ui(`正在上传 ${fmtBytes(body.size)}…`, `Uploading ${fmtBytes(body.size)}…`));
       const m = await api<PublishedMapRecord>('/api/maps', { method: 'POST', body, headers: { 'Content-Type': 'application/octet-stream' } });
       localStorage.setItem('tf3.author', authorName);
       mine.add({ id: m.id, title: m.title, ownerToken: m.ownerToken, createdAt: m.createdAt });
       current.published = m;
       current.snapshot = current.input = current.map = current.uploadCover = null;
       try { sessionStorage.removeItem('tf3.view.' + current.id); } catch {}
-      if (local === current) window.removeEventListener('beforeunload', warnBeforeUnload);
       if (local === current && location.pathname === '/local') {
         publishDetails.open = false;
         publishDetails.hidden = true;
@@ -784,14 +918,30 @@ export function createViewerController(host: ViewerHost): ViewerController {
         renderSharedHeader(m, true);
         pageVisit(location.pathname);
         viewedMap(m.id);
-        toast('发布成功');
+        toast(ui('发布成功', 'Map published'));
       }
+      publishedOk = true;
     } catch (err: unknown) {
-      note('发布失败：' + (err instanceof Error ? err.message : '未知错误'));
+      note(ui('发布失败：', 'Could not publish: ') + (err instanceof Error ? payloadErrorText(err.message, englishSite) : ui('未知错误', 'Unknown error')));
+      if (pendingLanguage) {
+        pendingLanguage = null;
+        toast(ui('发布失败，已取消切换语言。', 'Publish failed. Language switch was canceled.'));
+      }
     } finally {
       current.publishing = false;
+      pendingPublications--;
       coverSource.disabled = coverFileInput.disabled = !!local?.publishing;
       btn.disabled = !readyCover || !!local?.publishing;
+      if (pendingPublications === 0) {
+        if (!local || local.saved || local.published) window.removeEventListener('beforeunload', warnBeforeUnload);
+        if (publishedOk && pendingLanguage && pendingLanguage !== document.documentElement.lang) {
+          const nextLang = pendingLanguage;
+          pendingLanguage = null;
+          if (sharedMapId && location.pathname === '/m/' + sharedMapId) saveSharedReloadState(sharedMapId);
+          window.removeEventListener('beforeunload', warnBeforeUnload);
+          host.applyLanguage(nextLang);
+        }
+      }
     }
   };
 
@@ -831,13 +981,13 @@ export function createViewerController(host: ViewerHost): ViewerController {
   shareDetails.ontoggle = () => { if (shareDetails.open) shareUrlInput.value = shareUrl(); };
   $('#copy').onclick = async () => {
     const url = shareUrlInput.value = shareUrl();
-    try { await navigator.clipboard.writeText(url); toast('已复制分享链接'); }
-    catch { shareUrlInput.focus(); shareUrlInput.select(); toast('请选择并复制链接'); }
+    try { await navigator.clipboard.writeText(url); toast(ui('已复制分享链接', 'Share link copied')); }
+    catch { shareUrlInput.focus(); shareUrlInput.select(); toast(ui('请选择并复制链接', 'Select and copy the link')); }
   };
   $('#system-share').hidden = !navigator.share;
   $('#system-share').onclick = async () => {
     try { await navigator.share({ title: $('#v-title').textContent || '', url: shareUrl() }); }
-    catch (err: unknown) { if (!(err instanceof Error) || err.name !== 'AbortError') toast('系统分享未能打开，请复制链接。'); }
+    catch (err: unknown) { if (!(err instanceof Error) || err.name !== 'AbortError') toast(ui('系统分享未能打开，请复制链接。', 'Could not open device sharing. Copy the link instead.')); }
   };
 
   // ---- ZIP member picker & cancel
@@ -848,7 +998,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     const index = Number(el.value);
     local.name = local.choices[index];
     local.choices = null;
-    local.status = ['正在解压所选存档', null];
+    local.status = [ui('正在解压所选存档', 'Extracting selected save'), null];
     if (!local.remote) window.addEventListener('beforeunload', warnBeforeUnload);
     activeLoad.choose(index);
     overlay(local.name, ...local.status);
@@ -868,12 +1018,12 @@ export function createViewerController(host: ViewerHost): ViewerController {
   // ---- shared map page
   function renderSharedHeader(m: PublicMapRecord, openShare = false): void {
     if (location.pathname !== '/m/' + m.id) return;
-    document.title = m.title + ' · 狂热运输3存档查看器';
+    document.title = m.title + ui(' · 狂热运输3存档查看器', ' · Transport Fever 3 Save Viewer');
     $('#v-title').textContent = m.title;
     $('#v-meta').textContent = [
-      m.author && '作者 ' + m.author,
-      fmtDate(m.createdAt) + ' 发布',
-      m.stats.date && '游戏日期 ' + fmtDate(m.stats.date + 'T12:00:00'),
+      m.author && ui('作者 ', 'By ') + m.author,
+      ui(fmtDate(m.createdAt) + ' 发布', 'Published ' + fmtDate(m.createdAt)),
+      m.stats.date && ui('游戏日期 ', 'Game date ') + fmtDate(m.stats.date + 'T12:00:00'),
       statLine(m.stats),
       `${m.stats.widthKm}×${m.stats.heightKm} km`,
     ].filter(Boolean).join(' · ');
@@ -890,22 +1040,22 @@ export function createViewerController(host: ViewerHost): ViewerController {
     publishDetails.hidden = true;
     shareDetails.hidden = true;
     $('#v-actions').replaceChildren();
-    $('#v-title').textContent = '正在加载…';
+    $('#v-title').textContent = ui('正在加载…', 'Loading…');
     $('#v-meta').textContent = '';
     view.map = null;
     view.draw();
-    let source = '分享地图';
-    overlay(source, '正在获取地图信息', null);
+    let source = ui('分享地图', 'Shared map');
+    overlay(source, ui('正在获取地图信息', 'Loading map details'), null);
     try {
       const m = await metaPromise;
       if (ticket !== host.getViewingTicket()) return;
       source = m.sourceName || m.title;
       renderSharedHeader(m);
-      overlay(source, `正在下载地图数据（${fmtBytes(m.bytes)}）`, 0);
+      overlay(source, ui(`正在下载地图数据（${fmtBytes(m.bytes)}）`, `Downloading map data (${fmtBytes(m.bytes)})`), 0);
       const query = new URLSearchParams({ v: String(PAYLOAD_FORMAT) });
       if (m.stats.payloadRevision) query.set('rev', String(m.stats.payloadRevision));
       const res = await fetch(`/api/maps/${id}/data?${query}`);
-      if (!res.ok) throw new Error(res.status === 404 ? '找不到这张地图的数据。' : '地图数据下载失败，请稍后重试。');
+      if (!res.ok) throw new Error(res.status === 404 ? ui('找不到这张地图的数据。', 'Map data not found.') : ui('地图数据下载失败，请稍后重试。', 'Map download failed. Try again later.'));
       const reader = res.body!.getReader(), chunks: Uint8Array[] = [];
       let got = 0;
       for (;;) {
@@ -913,26 +1063,36 @@ export function createViewerController(host: ViewerHost): ViewerController {
         if (ticket !== host.getViewingTicket()) { await reader.cancel(); return; }
         if (done) break;
         chunks.push(value); got += value.length;
-        overlay(source, `正在下载地图数据（${fmtBytes(m.bytes)}）`, got / m.bytes);
+        overlay(source, ui(`正在下载地图数据（${fmtBytes(m.bytes)}）`, `Downloading map data (${fmtBytes(m.bytes)})`), got / m.bytes);
       }
       const bytes = new Uint8Array(got); let o = 0;
       for (const c of chunks) { bytes.set(c, o); o += c.length; }
-      overlay(source, '正在绘制地图', null);
+      overlay(source, ui('正在绘制地图', 'Drawing map'), null);
       const [map] = await Promise.all([decodeMap(bytes), dictionaryReady]);
       if (ticket !== host.getViewingTicket()) return;
       overlay();
       sharedMapId = id;
       showMap(map);
+      const reloadState = consumeSharedReloadState(id);
+      if (reloadState) {
+        restoreControls(reloadState.controls);
+        restoreMetaExpanded(reloadState.metaExpanded);
+        if (reloadState.panel) {
+          const panel = popovers.find(p => p.id === reloadState.panel && !p.hidden);
+          if (panel) panel.open = true;
+        }
+      }
       shareUrlInput.value = shareUrl(id);
       viewedMap(id);
       $('#v-meta').append(...readingNotes(map));
     } catch (err: unknown) {
       if (ticket !== host.getViewingTicket()) return;
       if ((err as ApiError)?.status === 404) {
-        host.showError('链接无效或地图已删除', '找不到这张地图。它可能已被发布者删除，或者链接不完整。');
+        host.showError(ui('链接无效或地图已删除', 'Invalid link or deleted map'), ui('找不到这张地图。它可能已被发布者删除，或者链接不完整。', 'Map not found. The publisher may have deleted it, or the link may be incomplete.'));
         return;
       }
-      overlay(source, '加载失败：' + (err instanceof Error ? err.message : '未知错误'), null, true, { canChooseSave: false });
+      const detail = err instanceof Error ? payloadErrorText(err.message, englishSite) : ui('未知错误', 'Unknown error');
+      overlay(source, englishSite ? (/^Could not /i.test(detail) ? detail : 'Could not load map: ' + detail) : '加载失败：' + detail, null, true, { canChooseSave: false });
     }
   }
 
@@ -949,6 +1109,57 @@ export function createViewerController(host: ViewerHost): ViewerController {
         activeLoad.cancel(); activeLoad = null; local = null;
       }
       closePopovers();
+    },
+    prepareLanguageChange(selected: string): LanguageChangeDecision {
+      if (pendingPublications > 0) {
+        pendingLanguage = selected;
+        toast(ui('正在发布地图，保存完成后将切换语言。', 'Publishing map. Language will switch once publishing finishes.'));
+        return 'deferred';
+      }
+      if (activeLoad) {
+        toast(local?.choices
+          ? ui('请先选择存档或取消打开，再切换语言。', 'Choose a save or cancel opening before switching languages.')
+          : ui('正在读取存档，请等待读取完成后再切换语言。', 'Reading save. Wait until it finishes before switching languages.'));
+        return 'blocked';
+      }
+      view.stopCameraMotion();
+      if (sharedMapId && location.pathname === '/m/' + sharedMapId) {
+        clearTimeout(cameraTimer);
+        updateViewLink();
+        saveSharedReloadState(sharedMapId);
+      }
+      if (!local?.map || local.published) return 'ready';
+      if (!local.snapshot && !local.payload) {
+        toast(ui('浏览器无法保存当前预览，请稍后再切换语言。', 'Your browser could not save this preview. Try switching languages later.'));
+        return 'blocked';
+      }
+      const openPanel = location.pathname === '/local' ? popovers.find(p => p.open)?.id : undefined;
+      if (location.pathname === '/local') {
+        rememberLocalView();
+        saveLocalReloadPanel(local.id, openPanel);
+      }
+      const draft: LocalDraftState | undefined = local.draft
+        ? {
+            ...local.draft,
+            ...(openPanel ? { panel: openPanel } : {}),
+          }
+        : undefined;
+      const entry: LocalHistoryState = {
+        id: local.id, name: local.name, snapshot: local.snapshot ?? undefined, payload: local.payload,
+        uploadCover: local.uploadCover, draft,
+      };
+      try {
+        if (location.pathname === '/local') history.replaceState(entry, '');
+        else {
+          const base = history.state && typeof history.state === 'object' ? history.state : {};
+          history.replaceState({ ...base, resumePreview: entry }, '');
+        }
+      } catch {
+        toast(ui('浏览器无法保存当前预览，请稍后再切换语言。', 'Your browser could not save this preview. Try switching languages later.'));
+        return 'blocked';
+      }
+      window.removeEventListener('beforeunload', warnBeforeUnload);
+      return 'ready';
     },
     canResumeLocal(): boolean {
       return !!local?.map && !local.published;
@@ -967,7 +1178,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
         if (!(err instanceof Error) || (err.name !== 'QuotaExceededError' && err.name !== 'DataCloneError')) throw err;
         local.saved = false;
         host.navigate('/local', false, { id: local.id });
-        toast('当前预览可以继续浏览，刷新后需要重新选择存档。', 6000);
+        toast(ui('当前预览可以继续浏览，刷新后需要重新选择存档。', 'You can keep browsing this preview. Choose the save again after refreshing.'), 6000);
       }
     },
     retryLocal(): boolean {

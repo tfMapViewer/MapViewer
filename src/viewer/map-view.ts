@@ -1,4 +1,5 @@
 import { interpolateCamera, type CameraPose } from './camera-motion.ts';
+import { ui } from './site-language.ts';
 import { COVER_EDGE, encodeCover } from './map-cover.ts';
 import { labelText, missionEntities, resourceKey } from './resource-names.ts';
 import { plotSurfaces } from './plot-surfaces.ts';
@@ -262,7 +263,7 @@ export function roadWeight(plan?: { width?: number; speedKmh?: number }): number
   return 1 + .22 * Math.min(3, Math.max(-1, steps));
 }
 
-const KINDS: Record<string, string> = { rail: '火车站', air: '机场', street: '汽车站', water: '港口' };
+const KINDS: Record<string, string> = { rail: ui('火车站', 'Train station'), air: ui('机场', 'Airport'), street: ui('汽车站', 'Bus station'), water: ui('港口', 'Port') };
 const BUILDING_ZOOM = .16, FACILITY_LABEL_ZOOM = .45;
 // CSS pixels per world metre. Leave an icon-only range between names and the network overview.
 const labelOpacity = (z: number): number => fadeBetween(z, .06, .08);
@@ -281,24 +282,24 @@ function loadIcons(): void {
 }
 
 const ASSET_GROUP_LABELS: Record<string, string> = {
-  warehouse: '仓库', bridge: '桥梁', tunnel: '隧道', crossing: '平交道口', buoy: '航道浮标',
+  warehouse: ui('仓库', 'Warehouse'), bridge: ui('桥梁', 'Bridge'), tunnel: ui('隧道', 'Tunnel'), crossing: ui('平交道口', 'Level crossing'), buoy: ui('航道浮标', 'Navigation buoy'),
 };
 
 export function facilityKind(p: MapPoint): string {
   if (p.landmark) {
-    if (p.landmark.main) return '地标';
-    if (p.level === 4) return '地标 · 已完工';
-    if (p.level !== undefined && p.level >= 1 && p.level <= 3) return `地标 · 施工阶段 ${p.level}`;
-    return p.level === 0 ? '地标 · 待施工' : '地标 · 施工进度未知';
+    if (p.landmark.main) return ui('地标', 'Landmark');
+    if (p.level === 4) return ui('地标 · 已完工', 'Landmark · Complete');
+    if (p.level !== undefined && p.level >= 1 && p.level <= 3) return ui(`地标 · 施工阶段 ${p.level}`, `Landmark · Construction stage ${p.level}`);
+    return p.level === 0 ? ui('地标 · 待施工', 'Landmark · Awaiting construction') : ui('地标 · 施工进度未知', 'Landmark · Construction progress unknown');
   }
   if (p.typeName) return p.typeName;
   const a = localResourcePath(p.path || '').split('/');
-  if (p.asset) return ASSET_GROUP_LABELS[p.asset.group] || '设施';
-  if (a[0] === 'stations') return KINDS[a[1]] || '车站';
-  if (a[0] === 'depots') return '维护设施';
-  if (a[0] === 'warehouses') return '仓库';
-  if (p.industry) return '产业';
-  return '设施';
+  if (p.asset) return ASSET_GROUP_LABELS[p.asset.group] || ui('设施', 'Facility');
+  if (a[0] === 'stations') return KINDS[a[1]] || ui('车站', 'Station');
+  if (a[0] === 'depots') return ui('维护设施', 'Depot');
+  if (a[0] === 'warehouses') return ui('仓库', 'Warehouse');
+  if (p.industry) return ui('产业', 'Industry');
+  return ui('设施', 'Facility');
 }
 
 function prepareLabel(p: MapPoint, packages?: string[], mission?: Record<string, string> | null): void {
@@ -410,7 +411,7 @@ export function buildPoints(map: MapData, dictionary?: ResourceDictionary | null
     prepareLabel(p, map.packages, mission);
     localizePoint(p, dictionary);
   }
-  points.push(...map.cities.map(c => ({ ...c, city: true })));
+  points.push(...map.cities.map(c => ({ ...c, name: c.name || ui('未命名城市', 'Unnamed city'), city: true })));
   return points;
 }
 
@@ -1109,7 +1110,7 @@ export class MapView {
       const cy = whole ? t.top - t.h * 4 : this.cy;
       const [a, b] = this.basis, [sx, sy] = this.projectDelta(cx, cy);
       await this.catalogReady;
-      if (this.map !== map) throw new Error('地图已切换，请重新导出。');
+      if (this.map !== map) throw new Error(ui('地图已切换，请重新导出。', 'The map changed. Export it again.'));
       const groups: string[] = [];
       for (const [kind, layer, color] of [[0, 'road', '#937953'], [1, 'rail', RAIL_INK]] as const) {
         if (!this.isEnabled(layer)) continue;
@@ -1133,7 +1134,7 @@ export class MapView {
         }
         if (paths.length) groups.push(`<g id="${layer}" stroke="${color}">${paths.join('')}</g>`);
       }
-      if (!groups.length) throw new Error('当前没有可导出的道路或铁路，请检查图层。');
+      if (!groups.length) throw new Error(ui('当前没有可导出的道路或铁路，请检查图层。', 'No visible roads or railways to export. Check your layers.'));
       return new Blob([
         `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><g fill="none" transform="matrix(${a * z} ${b * z} ${b * z} ${-a * z} ${width / 2 - sx * z} ${height / 2 - sy * z})">${groups.join('')}</g></svg>`,
       ], { type: 'image/svg+xml' });
@@ -1142,7 +1143,7 @@ export class MapView {
     const mime = 'image/' + format;
     const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, mime, .94));
     canvas.width = canvas.height = 0;
-    if (blob?.type !== mime) throw new Error('无法生成图片，请降低分辨率或选择 PNG 后重试。');
+    if (blob?.type !== mime) throw new Error(ui('无法生成图片，请降低分辨率或选择 PNG 后重试。', 'Could not generate the image. Lower the resolution or try PNG.'));
     return blob;
   }
 
@@ -1156,11 +1157,11 @@ export class MapView {
     canvas.width = Math.max(1, whole ? width : Math.round(this.cv.width * ratio));
     canvas.height = Math.max(1, whole ? height : Math.round(this.cv.height * ratio));
     const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('无法创建图片，请降低分辨率后重试。');
+    if (!ctx) throw new Error(ui('无法创建图片，请降低分辨率后重试。', 'Could not create the image. Lower the resolution and try again.'));
     const background = getComputedStyle(this.cv.parentElement!).backgroundColor;
     if (whole) {
       await Promise.all([this.landmarkArtReady, this.mapArtReady]);
-      if (this.map !== map) throw new Error('地图已切换，请重新导出。');
+      if (this.map !== map) throw new Error(ui('地图已切换，请重新导出。', 'The map changed. Export it again.'));
       const camera = Object.assign(Object.create(this), { cx, cy, z, angle, finishShore: true }) as MapView;
       render(ctx, camera, canvas.width, canvas.height, 1, true);
       ctx.setTransform(1, 0, 0, 1, 0, 0);

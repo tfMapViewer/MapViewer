@@ -15,6 +15,7 @@
     <a href="/community" data-link>社区地图</a>
     <a href="/mine" data-link>我的发布</a>
     <button aria-describedby="local-privacy" data-open-save id="open-file" class="btn primary" type="button">打开存档</button>
+    <select id="site-language" aria-label="界面语言" hidden></select>
     <input data-file id="file" type="file" accept=".sav,.zip" hidden>
   </nav>
 </header>
@@ -125,7 +126,7 @@
             <div class="glass panel">
               <label class="check"><input type="checkbox" id="share-camera" checked>包含当前视角</label>
               <input id="share-url" aria-label="分享链接" readonly>
-              <p id="owner-note" hidden>管理权限保存在当前浏览器里。请使用同一设备和浏览器管理地图，清除浏览器数据会失去管理权限。</p>
+              <p id="owner-note" hidden>管理权限保存在当前浏览器里。请使用同一设备、浏览器和站点管理地图，清除浏览器数据会失去管理权限。</p>
               <div class="share-actions">
                 <button id="copy" class="btn primary" type="button">复制链接</button>
                 <button id="system-share" class="btn" type="button" hidden>系统分享</button>

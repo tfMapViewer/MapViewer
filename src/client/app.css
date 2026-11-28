@@ -338,3 +338,9 @@ summary { cursor: pointer; }
   border-color: color-mix(in srgb, #75d5b15c 55%, var(--surface));
   color: var(--muted);
 }
+
+@media (max-width: 580px) {
+  .top { flex-wrap: wrap; gap: 4px 8px; }
+  .top nav { margin-left: auto; }
+  :lang(en) .dock { flex-wrap: wrap; }
+}

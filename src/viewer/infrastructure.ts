@@ -1,3 +1,6 @@
+import { englishSite } from './site-language.ts';
+import { resourceKey, labelText } from './resource-names.ts';
+import type { ResourceDictionary } from './types.ts';
 // The catalogue describes possible parts. Map geometry comes exclusively from
 // placed constructions, indexed network/crossing records and model instances.
 import { loadShape, sampleEdge } from './assets.ts';
@@ -85,8 +88,43 @@ export interface InfraRenderView {
   art: { infra: IndexedInfrastructure } | null;
 }
 
-export function infrastructureLabel(asset: InfrastructureCatalogAsset): string {
-  return asset.label.replace(/ · [ABC] 期建设模板$/, '').replace(/道口 [ABC]$/, '道口');
+const englishLabels: Record<string, string> = {
+  "仓库本体": "Warehouse",
+  "散货堆场": "Bulk warehouse",
+  "平板货仓": "Flatbed warehouse",
+  "件货仓": "Goods warehouse",
+  "液体罐区": "Liquid warehouse",
+  "通用仓": "Universal warehouse",
+  "斜拉桥": "Cable-stayed bridge",
+  "混凝土桥": "Concrete bridge",
+  "钢桥": "Steel bridge",
+  "石桥": "Stone bridge",
+  "悬索桥": "Suspension bridge",
+  "系杆拱桥": "Tied-arch bridge",
+  "栈桥（铁路）": "Rail trestle",
+  "栈桥（公路）": "Road trestle",
+  "早期铁路洞口": "Early rail tunnel portal",
+  "早期公路洞口": "Early road tunnel portal",
+  "现代铁路洞口": "Modern rail tunnel portal",
+  "现代公路洞口": "Modern road tunnel portal",
+  "铁路隧道 C（隐藏）": "Rail tunnel C (hidden)",
+  "欧洲道口": "European level crossing",
+  "俄罗斯道口": "Russian level crossing",
+  "美国道口": "US level crossing",
+  "早期浮标": "Early buoy",
+  "钟形浮标": "Bell buoy",
+  "GL 型浮标": "GL buoy",
+  "绿色雷达浮标": "Green radar buoy",
+  "红色雷达浮标": "Red radar buoy",
+  "绿色简式浮标": "Green spar buoy",
+  "红色简式浮标": "Red spar buoy"
+};
+
+export function infrastructureLabel(asset: InfrastructureCatalogAsset, dictionary?: ResourceDictionary | null): string {
+  const official = labelText(dictionary, resourceKey(asset.id));
+  if (official) return official;
+  const label = asset.label.replace(/ · [ABC] 期建设模板$/, '').replace(/道口 [ABC]$/, '道口');
+  return englishSite ? englishLabels[label] || asset.id : label;
 }
 
 export function menuAssets(

@@ -16,6 +16,8 @@
   },
   "include": [
     "src/shared/**/*.ts",
+    "src/i18n/payload.ts",
+    "src/i18n/request-language.ts",
     "src/parser/**/*.ts",
     "src/viewer/**/*.ts",
     "src/viewer/generated/hq-layout.js",

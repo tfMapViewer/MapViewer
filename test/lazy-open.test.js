@@ -17,6 +17,8 @@ before(async () => {
   if (skipReason) return;
   dir = await mkdtemp(join(tmpdir(), 'tf3-lazy-'));
   process.env.DATA_DIR = dir;
+  process.env.ENGLISH_HOSTS = 'localhost';
+  process.env.TRUST_PROXY = '1';
   ({ server } = await import('../server/server.js'));
   await new Promise(ok => server.listen(0, '127.0.0.1', ok));
   base = 'http://127.0.0.1:' + server.address().port;
@@ -368,72 +370,80 @@ test('rapid replacements coalesce main-thread temp sweeps and recover from sweep
   } finally { await context.close(); }
 });
 
-test('home save instructions and community navigation work without JavaScript', { skip: skipReason }, async () => {
-  const context = await browser.newContext({ javaScriptEnabled: false });
-  const db = new DatabaseSync(join(dir, 'app.db'));
-  try {
-    db.prepare('INSERT INTO maps (id, title, owner_hash, created_at, bytes, stats) VALUES (?, ?, ?, 1, 0, ?)').run(
-      'NoJsMap123', '山城铁路', '', JSON.stringify({ cities: 2, industries: 4 }),
-    );
-    const page = await context.newPage();
-    await page.goto(base);
-    assert.ok(await page.getByRole('heading', { name: '打开存档，查看整张地图' }).isVisible());
-    await page.getByText('在哪里找存档？', { exact: true }).click();
-    assert.ok(await page.getByText('userdata/账号编号/3493540/local/save', { exact: true }).isVisible());
-    await page.getByRole('link', { name: '社区地图', exact: true }).click();
-    assert.ok(await page.getByRole('heading', { name: '社区地图' }).isVisible());
-    await page.getByRole('link', { name: '山城铁路' }).click();
-    assert.ok(await page.getByRole('heading', { name: '山城铁路' }).isVisible());
-    assert.ok(await page.getByText('山城铁路有 2 座城市、4 处产业。').isVisible());
-  } finally {
-    db.prepare('DELETE FROM maps WHERE id = ?').run('NoJsMap123');
-    db.close();
-    await context.close();
-  }
-});
+for (const english of [false, true]) {
+  const label = (zh, en) => english ? en : zh;
+  test('save help and community navigation without JavaScript in ' + label('Chinese', 'English'), { skip: skipReason }, async () => {
+    const origin = english ? base.replace('127.0.0.1', 'localhost') : base;
+    const context = await browser.newContext({ javaScriptEnabled: false });
+    const db = new DatabaseSync(join(dir, 'app.db'));
+    try {
+      db.prepare('INSERT INTO maps (id, title, owner_hash, created_at, bytes, stats) VALUES (?, ?, ?, 1, 0, ?)').run(
+        'NoJsMap123', '山城铁路', '', JSON.stringify({ cities: 2, industries: 4 }),
+      );
+      const page = await context.newPage();
+      await page.goto(origin);
+      assert.equal(await page.locator('link[rel=canonical]').getAttribute('href'), origin + '/');
+      assert.match(await page.locator('meta[name=description]').getAttribute('content'), english ? /Transport Fever 3/ : /狂热运输3/);
+      assert.ok(await page.getByRole('heading', { name: label('打开存档，查看整张地图', 'Explore your save on an interactive map') }).isVisible());
+      await page.getByText(label('在哪里找存档？', 'Where are my saves?'), { exact: true }).click();
+      assert.ok(await page.getByText(label('userdata/账号编号/3493540/local/save', 'userdata/account-ID/3493540/local/save'), { exact: true }).isVisible());
+      await page.getByRole('link', { name: label('社区地图', 'Community maps'), exact: true }).click();
+      assert.ok(await page.getByRole('heading', { name: label('社区地图', 'Community maps') }).isVisible());
+      await page.getByRole('link', { name: '山城铁路' }).click();
+      assert.ok(await page.getByRole('heading', { name: '山城铁路' }).isVisible());
+      assert.ok(await page.getByText(label('山城铁路有 2 座城市、4 处产业。', '山城铁路 — 2 cities and 4 industries.')).isVisible());
+    } finally {
+      db.prepare('DELETE FROM maps WHERE id = ?').run('NoJsMap123');
+      db.close();
+      await context.close();
+    }
+  });
 
-test('community pagination keeps 404s, links and sort consistent after startup and refresh', { skip: skipReason }, async () => {
-  const context = await browser.newContext();
-  const db = new DatabaseSync(join(dir, 'app.db'));
-  try {
-    const insert = db.prepare('INSERT INTO maps (id, title, owner_hash, created_at, up, bytes, stats) VALUES (?, ?, ?, ?, ?, 0, ?)');
-    for (let i = 0; i < 25; i++) {
-      insert.run('Paging' + String(i).padStart(4, '0'), '分页 ' + i, '', Date.now() - 100000 + i, 25 - i, '{}');
+  test('community pagination after startup and refresh in ' + label('Chinese', 'English'), { skip: skipReason }, async () => {
+    const origin = english ? base.replace('127.0.0.1', 'localhost') : base;
+    const context = await browser.newContext();
+    const db = new DatabaseSync(join(dir, 'app.db'));
+    try {
+      const insert = db.prepare('INSERT INTO maps (id, title, owner_hash, created_at, up, bytes, stats) VALUES (?, ?, ?, ?, ?, 0, ?)');
+      for (let i = 0; i < 25; i++) {
+        insert.run('Paging' + String(i).padStart(4, '0'), '分页 ' + i, '', Date.now() - 100000 + i, 25 - i, '{}');
+      }
+      const page = await context.newPage();
+      for (const value of ['abc', '9999999999']) {
+        const response = await page.goto(origin + '/community?page=' + value);
+        assert.equal(response.status(), 404);
+        await page.locator('#error:not([hidden])').waitFor();
+        assert.equal(await page.locator('#community').isVisible(), false);
+      }
+      await page.goto(origin + '/community?page=2');
+      await page.locator('#board .card').first().waitFor();
+      assert.equal(await page.locator('#board h3').first().textContent(), '分页 0');
+      await page.getByRole('link', { name: label('上一页', 'Previous page') }).click();
+      await page.waitForURL(origin + '/community');
+      await page.locator('#board-more').scrollIntoViewIfNeeded();
+      await page.waitForFunction(() => document.querySelectorAll('#board .card').length === 25);
+      assert.equal(await page.locator('#board h3').last().textContent(), '分页 0');
+      await page.getByRole('button', { name: label('热门', 'Trending') }).click();
+      await page.waitForURL(origin + '/community?sort=hot');
+      await page.reload();
+      await page.locator('#board .card').first().waitFor();
+      assert.equal(await page.locator('#board h3').first().textContent(), '分页 0');
+      assert.equal(await page.title(), label('社区地图 · 热门 · 狂热运输3存档查看器', 'Community maps · Trending · Transport Fever 3 Save Viewer'));
+      assert.equal(await page.getByRole('button', { name: label('热门', 'Trending') }).getAttribute('aria-pressed'), 'true');
+      await page.goto(origin + '/community?sort=hot&page=2');
+      await page.reload();
+      assert.equal(await page.locator('link[rel=canonical]').getAttribute('href'), origin + '/community?sort=hot&page=2');
+      await page.locator('#board .card').first().waitFor();
+      assert.equal(await page.title(), label('社区地图 · 热门 · 第2页 · 狂热运输3存档查看器', 'Community maps · Trending · Page 2 · Transport Fever 3 Save Viewer'));
+      assert.equal(await page.locator('#board h3').first().textContent(), '分页 24');
+      assert.equal(await page.getByRole('link', { name: label('上一页', 'Previous page') }).getAttribute('href'), '/community?sort=hot');
+    } finally {
+      db.prepare("DELETE FROM maps WHERE id GLOB 'Paging[0-9][0-9][0-9][0-9]'").run();
+      db.close();
+      await context.close();
     }
-    const page = await context.newPage();
-    for (const value of ['abc', '9999999999']) {
-      const response = await page.goto(base + '/community?page=' + value);
-      assert.equal(response.status(), 404);
-      await page.locator('#error:not([hidden])').waitFor();
-      assert.equal(await page.locator('#community').isVisible(), false);
-    }
-    await page.goto(base + '/community?page=2');
-    await page.locator('#board .card').first().waitFor();
-    assert.equal(await page.locator('#board h3').first().textContent(), '分页 0');
-    await page.getByRole('link', { name: '上一页' }).click();
-    await page.waitForURL(base + '/community');
-    await page.locator('#board-more').scrollIntoViewIfNeeded();
-    await page.waitForFunction(() => document.querySelectorAll('#board .card').length === 25);
-    assert.equal(await page.locator('#board h3').last().textContent(), '分页 0');
-    await page.getByRole('button', { name: '热门' }).click();
-    await page.waitForURL(base + '/community?sort=hot');
-    await page.reload();
-    await page.locator('#board .card').first().waitFor();
-    assert.equal(await page.locator('#board h3').first().textContent(), '分页 0');
-    assert.equal(await page.title(), '社区地图 · 热门 · 狂热运输3存档查看器');
-    assert.equal(await page.getByRole('button', { name: '热门' }).getAttribute('aria-pressed'), 'true');
-    await page.goto(base + '/community?sort=hot&page=2');
-    await page.reload();
-    await page.locator('#board .card').first().waitFor();
-    assert.equal(await page.title(), '社区地图 · 热门 · 第2页 · 狂热运输3存档查看器');
-    assert.equal(await page.locator('#board h3').first().textContent(), '分页 24');
-    assert.equal(await page.getByRole('link', { name: '上一页' }).getAttribute('href'), '/community?sort=hot');
-  } finally {
-    db.prepare("DELETE FROM maps WHERE id GLOB 'Paging[0-9][0-9][0-9][0-9]'").run();
-    db.close();
-    await context.close();
-  }
-});
+  });
+}
 
 test('middle drag rotates the local preview and releases outside the canvas', { skip: skipReason }, async () => {
   const page = await browser.newPage();
@@ -654,4 +664,428 @@ test('published camera survives framing, resize and reload while default links s
   } finally {
     await page.close();
   }
+});
+
+test('one build opens ZIP saves, exports and shares maps across both site languages', { skip: skipReason }, async t => {
+  const { BlobReader, BlobWriter, ZipWriter } = await import('../dist/node/vendor/zip-2.25.0.min.js');
+  const zip = new ZipWriter(new BlobWriter(), { useWebWorkers: false });
+  const save = minimalValidSave('玩家地图.sav');
+  for (const name of ['another.sav', save.name]) await zip.add(name, new BlobReader(new Blob([save.buffer])));
+  const archive = Buffer.from(await (await zip.close()).arrayBuffer());
+  const englishBase = base.replace('127.0.0.1', 'localhost');
+  for (const [origin, english] of [[englishBase, true], [base, false]]) {
+    const page = await browser.newPage({ locale: english ? 'zh-CN' : 'en-US' });
+    t.after(() => page.close());
+    await page.setExtraHTTPHeaders({ 'X-Forwarded-Host': english ? '127.0.0.1' : 'localhost' });
+    const requested = [];
+    page.on('request', req => requested.push(new URL(req.url()).pathname));
+    await page.goto(origin);
+    assert.equal(await page.locator('html').getAttribute('lang'), english ? 'en' : 'zh-CN');
+    assert.equal(await page.textContent('#open-file'), english ? 'Open save' : '打开存档');
+    assert.ok(!requested.some(path => /viewer-page-|save-loader-|worker-|\/(en|zh_CN)-/.test(path)));
+    const missing = await page.request.get(origin + '/api/maps/0000000000');
+    assert.equal(missing.status(), 404);
+    assert.equal((await missing.json()).error, english ? 'Map not found. The author may have deleted it.' : '地图不存在或已被作者删除');
+    await page.setInputFiles('#file', fakeSave('broken.sav'));
+    await page.waitForSelector('.ovbox.err');
+    assert.match(await page.textContent('#ov-text'), english ? /too small/ : /文件太小/);
+    await page.setInputFiles('#file', { name: 'archive.zip', mimeType: 'application/zip', buffer: archive });
+    await page.waitForSelector('#ov-choices');
+    assert.equal(await page.textContent('#ov-text'), english ? 'Choose a save to preview' : '请选择要预览的存档');
+    await page.selectOption('#ov-choices', { label: save.name });
+    await page.waitForSelector('#publish:not([hidden])');
+    assert.equal(await page.textContent('#v-title'), save.name);
+    assert.ok(requested.some(path => path.includes(english ? '/en-' : '/zh_CN-')));
+    await page.click('#export summary');
+    const downloaded = page.waitForEvent('download');
+    await page.locator('#export-form button[type=submit]').first().click();
+    assert.equal((await downloaded).suggestedFilename(), '玩家地图.png');
+
+    const title = '社区地图 $& <' + (english ? 'EN' : 'ZH') + '>';
+    await page.click('#publish summary');
+    await page.fill('#publish-form [name=title]', title);
+    await page.fill('#publish-form [name=author]', '作者');
+    await page.click('#publish-form button[type=submit]');
+    await page.waitForSelector('#share-url');
+    const link = new URL(await page.inputValue('#share-url'));
+    assert.equal(link.origin, origin);
+    await page.goto(origin + '/mine');
+    assert.equal(await page.locator('#mine h3').first().textContent(), title);
+    await page.getByRole('button', { name: english ? 'Edit' : '编辑', exact: true }).click();
+    assert.equal(await page.inputValue('#edit-map [name=title]'), title);
+    await page.click('#cancel-edit');
+
+    const otherOrigin = english ? base : englishBase;
+    const response = await page.goto(otherOrigin + link.pathname + '#@0,0,1');
+    const preview = await response.text();
+    assert.ok(preview.includes(`property="og:url" content="${otherOrigin}${link.pathname}"`));
+    assert.ok(preview.includes(`property="og:image" content="${otherOrigin}/api/maps/`));
+    assert.match(preview, /社区地图 \$&amp; &lt;/);
+    assert.ok(preview.includes(english ? '作者：作者。' : 'By 作者.'));
+    await page.waitForSelector('#overlay', { state: 'hidden' });
+    assert.equal(await page.textContent('#v-title'), title);
+    assert.ok((await page.title()).endsWith(english ? '狂热运输3存档查看器' : 'Transport Fever 3 Save Viewer'));
+    await page.goto(otherOrigin + '/community');
+    await page.getByRole('link', { name: title, exact: true }).first().waitFor();
+  }
+});
+
+test('the header language selector remembers a choice on the current host and route', { skip: skipReason }, async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    const url = base + '/community?sort=hot#maps';
+    await page.goto(url);
+    for (const lang of ['en', 'zh-CN']) {
+      await Promise.all([page.waitForNavigation(), page.selectOption('#site-language', lang)]);
+      assert.equal(page.url(), url);
+      assert.equal(await page.locator('html').getAttribute('lang'), lang);
+      assert.equal(await page.inputValue('#site-language'), lang);
+      const response = await page.request.get(base + '/api/maps/0000000000');
+      assert.match((await response.json()).error, lang === 'en' ? /Map not found/ : /地图不存在/);
+      await page.reload();
+      assert.equal(await page.inputValue('#site-language'), lang);
+    }
+    await page.goto(base.replace('127.0.0.1', 'localhost'));
+    assert.equal(await page.inputValue('#site-language'), 'en');
+  } finally { await context.close(); }
+});
+
+test('switching language during a hanging publish POST defers reload until ownerToken is saved without duplicate upload', { skip: skipReason }, async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => { window.__tf3EnableBench = true; });
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('pending-publish.sav'));
+    await page.waitForSelector('#publish:not([hidden])');
+
+    // Customize layer & publish form before uploading.
+    await page.click('#layer-menu summary');
+    await page.uncheck('input[data-layer=annotations]');
+    await page.click('#publish summary');
+    await page.fill('#publish-form [name=title]', '挂起发布地图');
+    await page.fill('#publish-form [name=author]', '测试作者');
+    await page.waitForFunction(() => !document.querySelector('#publish-form button[type=submit]').disabled);
+
+    let postCount = 0;
+    let releasePost;
+    const postStarted = new Promise(resolve => {
+      page.route('**/api/maps', async route => {
+        if (route.request().method() !== 'POST') return route.continue();
+        postCount++;
+        resolve();
+        await new Promise(done => { releasePost = done; });
+        await route.continue();
+      });
+    });
+
+    await page.click('#publish-form button[type=submit]');
+    await postStarted;
+    assert.equal(postCount, 1);
+
+    // Switch language while the publish POST is still in-flight.
+    await page.selectOption('#site-language', 'en');
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN');
+    assert.equal(await page.inputValue('#site-language'), 'zh-CN');
+    assert.doesNotMatch(await page.evaluate(() => document.cookie), /tf3_lang=en/);
+    assert.equal(new URL(page.url()).pathname, '/local');
+    assert.equal(postCount, 1);
+
+    // Release POST: client must persist ownerToken, navigate to /m/:id, and then reload into English.
+    await Promise.all([
+      page.waitForEvent('load'),
+      Promise.resolve().then(() => releasePost()),
+    ]);
+    await page.waitForSelector('#overlay', { state: 'hidden' });
+    assert.equal(postCount, 1);
+    assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+    assert.equal(await page.inputValue('#site-language'), 'en');
+    assert.match(await page.evaluate(() => document.cookie), /tf3_lang=en/);
+    const mapPath = new URL(page.url()).pathname;
+    assert.match(mapPath, /^\/m\/[A-Za-z0-9]{10}$/);
+    const mapId = mapPath.slice(3);
+    const saved = await page.evaluate(id => JSON.parse(localStorage.getItem('tf3.myMaps') || '[]').find(m => m.id === id), mapId);
+    assert.ok(saved?.ownerToken, 'ownerToken must be persisted before reloading into the new language');
+    assert.equal(await page.textContent('#v-title'), '挂起发布地图');
+    assert.ok(await page.getByRole('button', { name: 'Edit', exact: true }).isVisible());
+    assert.ok(await page.getByRole('button', { name: 'Delete', exact: true }).isVisible());
+    assert.equal(await page.evaluate(() => document.querySelector('#share').open), true);
+    assert.equal(await page.isChecked('input[data-layer=annotations]'), false);
+  } finally { await context.close(); }
+
+  // Also verify failed POST clears deferred language switch and leaves cookie/UI consistent.
+  const failContext = await browser.newContext();
+  try {
+    const page = await failContext.newPage();
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('failed-publish.sav'));
+    await page.waitForSelector('#publish:not([hidden])');
+    await page.click('#publish summary');
+    await page.fill('#publish-form [name=title]', '失败发布地图');
+    await page.waitForFunction(() => !document.querySelector('#publish-form button[type=submit]').disabled);
+
+    let releaseFail;
+    const failStarted = new Promise(resolve => {
+      page.route('**/api/maps', async route => {
+        if (route.request().method() !== 'POST') return route.continue();
+        resolve();
+        await new Promise(done => { releaseFail = done; });
+        await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: '服务器内部错误' }) });
+      });
+    });
+
+    await page.click('#publish-form button[type=submit]');
+    await failStarted;
+    await page.selectOption('#site-language', 'en');
+    releaseFail();
+    await page.waitForFunction(() => document.querySelector('#publish-note')?.textContent?.includes('发布失败'));
+    await page.waitForTimeout(150);
+    assert.equal(new URL(page.url()).pathname, '/local');
+    assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN');
+    assert.equal(await page.inputValue('#site-language'), 'zh-CN');
+    assert.doesNotMatch(await page.evaluate(() => document.cookie), /tf3_lang=en/);
+  } finally { await failContext.close(); }
+});
+
+test('switching language during ZIP member choice or active save reading keeps choices and cookie consistent', { skip: skipReason }, async () => {
+  const { BlobReader, BlobWriter, ZipWriter } = await import('../dist/node/vendor/zip-2.25.0.min.js');
+  const zip = new ZipWriter(new BlobWriter(), { useWebWorkers: false });
+  const save = minimalValidSave('second.sav');
+  for (const name of ['first.sav', save.name]) await zip.add(name, new BlobReader(new Blob([save.buffer])));
+  const archive = Buffer.from(await (await zip.close()).arrayBuffer());
+
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.goto(base);
+    await page.setInputFiles('#file', { name: 'multi.zip', mimeType: 'application/zip', buffer: archive });
+    await page.waitForSelector('#ov-choices:not([hidden])');
+    assert.equal(new URL(page.url()).pathname, '/local');
+
+    // Attempt language switch while waiting for ZIP member selection.
+    await page.selectOption('#site-language', 'en');
+    await page.waitForTimeout(150);
+    assert.equal(new URL(page.url()).pathname, '/local');
+    assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN');
+    assert.equal(await page.inputValue('#site-language'), 'zh-CN');
+    assert.doesNotMatch(await page.evaluate(() => document.cookie), /tf3_lang=en/);
+    assert.equal(await page.locator('#ov-choices').isVisible(), true);
+    assert.deepEqual(
+      await page.locator('#ov-choices option').allTextContents(),
+      ['选择存档…', 'first.sav', 'second.sav'],
+    );
+
+    // Choosing a member still opens the save, and switching language afterwards works.
+    await page.selectOption('#ov-choices', { label: 'second.sav' });
+    await page.waitForSelector('#publish:not([hidden])');
+    assert.equal(await page.textContent('#v-title'), 'second.sav');
+    await Promise.all([page.waitForEvent('load'), page.selectOption('#site-language', 'en')]);
+    await page.waitForSelector('#publish:not([hidden])');
+    assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+    assert.equal(await page.textContent('#v-title'), 'second.sav');
+  } finally { await context.close(); }
+
+  // Also verify switching language while a local save is actively being parsed does not interrupt reading.
+  const readingContext = await browser.newContext();
+  try {
+    const page = await readingContext.newPage();
+    await page.addInitScript(() => {
+      window.__workerStarted = false;
+      window.Worker = class PendingWorker {
+        postMessage() { window.__workerStarted = true; }
+        terminate() { window.__workerTerminated = true; }
+      };
+    });
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('slow-read.sav'));
+    await page.waitForFunction(() => window.__workerStarted === true);
+    await page.selectOption('#site-language', 'en');
+    await page.waitForTimeout(150);
+    assert.equal(new URL(page.url()).pathname, '/local');
+    assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN');
+    assert.equal(await page.inputValue('#site-language'), 'zh-CN');
+    assert.doesNotMatch(await page.evaluate(() => document.cookie), /tf3_lang=en/);
+    assert.equal(await page.evaluate(() => Boolean(window.__workerTerminated)), false);
+  } finally { await readingContext.close(); }
+});
+
+test('switching language on community preserves Resume local preview and its draft', { skip: skipReason }, async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => { window.__tf3EnableBench = true; });
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('resume-draft.sav'));
+    await page.waitForSelector('#publish:not([hidden])');
+    await page.evaluate(() => window.__tf3Viewer.view.setCamera(18, -24, 0.35, 45));
+    await page.click('#layer-menu summary');
+    await page.uncheck('input[data-layer=annotations]');
+    await page.click('#publish summary');
+    await page.fill('#publish-form [name=title]', '社区往返草稿');
+    await page.fill('#publish-form [name=author]', '作者甲');
+
+    await page.getByRole('link', { name: '社区地图' }).click();
+    await page.waitForURL(base + '/community');
+    assert.equal(await page.locator('#resume-local').isVisible(), true);
+
+    // Switch language on /community (twice) and verify the resume button survives.
+    await Promise.all([page.waitForEvent('load'), page.selectOption('#site-language', 'en')]);
+    assert.equal(new URL(page.url()).pathname, '/community');
+    assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+    assert.equal(await page.locator('#resume-local').isVisible(), true);
+    assert.equal(await page.textContent('#resume-local'), 'Resume local preview');
+
+    await Promise.all([page.waitForEvent('load'), page.selectOption('#site-language', 'zh-CN')]);
+    assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN');
+    assert.equal(await page.locator('#resume-local').isVisible(), true);
+    await Promise.all([page.waitForEvent('load'), page.selectOption('#site-language', 'en')]);
+    assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+    assert.equal(await page.locator('#resume-local').isVisible(), true);
+
+    await page.click('#resume-local');
+    await page.waitForURL(base + '/local');
+    await page.waitForSelector('#publish:not([hidden])');
+    assert.equal(await page.textContent('#v-title'), 'resume-draft.sav');
+    assert.equal(await page.isChecked('input[data-layer=annotations]'), false);
+    assert.equal(await page.isDisabled('input[data-layer=city]'), true);
+    const cam = await page.evaluate(() => {
+      const { cx, cy, z, angle } = window.__tf3Viewer.view;
+      return [Number(cx.toFixed(1)), Number(cy.toFixed(1)), Number(z.toFixed(2)), angle];
+    });
+    assert.deepEqual(cam, [18, -24, 0.35, 45]);
+    await page.click('#publish summary');
+    assert.equal(await page.inputValue('#publish-form [name=title]'), '社区往返草稿');
+    assert.equal(await page.inputValue('#publish-form [name=author]'), '作者甲');
+  } finally { await context.close(); }
+});
+
+test('switching language preserves viewer layers, filters, open panel, uploaded cover and shared view options', { skip: skipReason }, async () => {
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => { window.__tf3EnableBench = true; });
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('berlin-state.sav'));
+    await page.waitForSelector('#publish:not([hidden])');
+
+    // Modify layers, palette, industry style, camera, publish draft, and uploaded cover.
+    await page.evaluate(() => window.__tf3Viewer.view.setCamera(12.5, -16.5, 0.42, 30));
+    await page.click('#layer-menu summary');
+    await page.uncheck('input[data-layer=annotations]');
+    await page.uncheck('input[data-layer=contours]');
+    await page.selectOption('#climate', 'tropical');
+    await page.selectOption('#industry-style', 'late');
+    await page.click('#publish summary');
+    await page.fill('#publish-form [name=title]', 'Berlin-Brandenburg 草稿');
+    await page.fill('#publish-form [name=author]', 'Player1');
+    await page.uncheck('#publish-form [name=listed]');
+    await page.selectOption('#publish-form [name=coverSource]', 'upload');
+    await page.setInputFiles('#cover-file', { name: 'cover.png', mimeType: 'image/png', buffer: png1x1 });
+    await page.waitForSelector('#cover-preview:not([hidden])');
+    await page.waitForFunction(() => !document.querySelector('#publish-form button[type=submit]').disabled);
+
+    // Switch language while #publish is open.
+    await Promise.all([page.waitForEvent('load'), page.selectOption('#site-language', 'en')]);
+    await page.waitForSelector('#publish:not([hidden])');
+    await page.waitForSelector('#cover-preview:not([hidden])');
+    assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+    assert.equal(await page.isChecked('input[data-layer=annotations]'), false);
+    assert.equal(await page.isDisabled('input[data-layer=city]'), true);
+    assert.equal(await page.evaluate(() => document.querySelector('#marker-options').disabled), true);
+    assert.equal(await page.isChecked('input[data-layer=contours]'), false);
+    assert.equal(await page.inputValue('#climate'), 'tropical');
+    assert.equal(await page.inputValue('#industry-style'), 'late');
+    assert.equal(await page.evaluate(() => document.querySelector('#publish').open), true);
+    assert.equal(await page.inputValue('#publish-form [name=title]'), 'Berlin-Brandenburg 草稿');
+    assert.equal(await page.inputValue('#publish-form [name=author]'), 'Player1');
+    assert.equal(await page.isChecked('#publish-form [name=listed]'), false);
+    assert.equal(await page.inputValue('#publish-form [name=coverSource]'), 'upload');
+    await page.waitForFunction(() => !document.querySelector('#publish-form button[type=submit]').disabled);
+    const localCam = await page.evaluate(() => {
+      const { cx, cy, z, angle } = window.__tf3Viewer.view;
+      return [Number(cx.toFixed(1)), Number(cy.toFixed(1)), Number(z.toFixed(2)), angle];
+    });
+    assert.deepEqual(localCam, [12.5, -16.5, 0.42, 30]);
+
+    // Edit draft & camera after language switch, close #publish, then do a normal reload:
+    // latest edits in sessionStorage must win over the one-shot language handoff, and closed panel must stay closed.
+    await page.fill('#publish-form [name=title]', 'Berlin-Brandenburg B');
+    await page.evaluate(() => window.__tf3Viewer.view.setCamera(-22.5, 19.5, 0.55, 60));
+    await page.click('#layer-menu summary');
+    await page.check('input[data-layer=contours]');
+    await page.click('#layer-menu summary');
+    assert.equal(await page.evaluate(() => document.querySelector('#publish').open), false);
+    const sessionBeforeReload = await page.evaluate(() => {
+      const key = Object.keys(sessionStorage).find(k => k.startsWith('tf3.view.'));
+      return key ? JSON.parse(sessionStorage.getItem(key)) : null;
+    });
+    assert.equal(sessionBeforeReload?.title, 'Berlin-Brandenburg B');
+    assert.equal(await page.evaluate(() => 'draft' in (history.state || {})), false);
+
+    await page.reload();
+    await page.waitForSelector('#publish:not([hidden])');
+    assert.equal(await page.evaluate(() => document.querySelector('#publish').open), false);
+    assert.equal(await page.isChecked('input[data-layer=annotations]'), false);
+    assert.equal(await page.isChecked('input[data-layer=contours]'), true);
+    const reloadedCam = await page.evaluate(() => {
+      const { cx, cy, z, angle } = window.__tf3Viewer.view;
+      return [Number(cx.toFixed(1)), Number(cy.toFixed(1)), Number(z.toFixed(2)), angle];
+    });
+    assert.deepEqual(reloadedCam, [-22.5, 19.5, 0.55, 60]);
+    const sessionAfterReload = await page.evaluate(() => {
+      const key = Object.keys(sessionStorage).find(k => k.startsWith('tf3.view.'));
+      return key ? JSON.parse(sessionStorage.getItem(key)) : null;
+    });
+    assert.equal(sessionAfterReload?.title, 'Berlin-Brandenburg B');
+    await page.click('#publish summary');
+    await page.waitForSelector('#cover-preview:not([hidden])');
+    assert.equal(await page.inputValue('#publish-form [name=title]'), 'Berlin-Brandenburg B');
+    assert.equal(await page.inputValue('#publish-form [name=coverSource]'), 'upload');
+    await page.waitForFunction(() => !document.querySelector('#publish-form button[type=submit]').disabled);
+
+    // Publish with the restored uploaded cover and verify shared-page state across language switch.
+    await page.click('#publish-form button[type=submit]');
+    await page.waitForURL(url => url.pathname.startsWith('/m/'));
+    await page.waitForSelector('#share-url');
+    const sharedHash = new URL(page.url()).hash;
+    assert.ok(sharedHash.startsWith('#@-22.5,19.5,'), `expected preserved camera hash, got ${sharedHash}`);
+
+    // Uncheck "Include current view", keep #share open, then switch back to Chinese.
+    await page.uncheck('#share-camera');
+    assert.equal(new URL(await page.inputValue('#share-url')).hash, '');
+    await Promise.all([page.waitForEvent('load'), page.selectOption('#site-language', 'zh-CN')]);
+    await page.waitForSelector('#overlay', { state: 'hidden' });
+    assert.equal(await page.locator('html').getAttribute('lang'), 'zh-CN');
+    assert.equal(new URL(page.url()).hash, sharedHash);
+    assert.equal(await page.isChecked('input[data-layer=annotations]'), false);
+    assert.equal(await page.isChecked('input[data-layer=contours]'), true);
+    assert.equal(await page.inputValue('#climate'), 'tropical');
+    assert.equal(await page.evaluate(() => document.querySelector('#share').open), true);
+    assert.equal(await page.isChecked('#share-camera'), false);
+    assert.equal(new URL(await page.inputValue('#share-url')).hash, '');
+
+    // Re-check "Include current view" and verify a recipient on the English host opens at the same camera in English.
+    await page.check('#share-camera');
+    const recipientUrl = (await page.inputValue('#share-url')).replace('127.0.0.1', 'localhost');
+    assert.ok(recipientUrl.includes('#@-22.5,19.5,'));
+    const recipientContext = await browser.newContext();
+    try {
+      const recipientPage = await recipientContext.newPage();
+      await recipientPage.addInitScript(() => { window.__tf3EnableBench = true; });
+      await recipientPage.goto(recipientUrl);
+      await recipientPage.waitForSelector('#overlay', { state: 'hidden' });
+      assert.equal(await recipientPage.locator('html').getAttribute('lang'), 'en');
+      const recipientCam = await recipientPage.evaluate(() => {
+        const { cx, cy, z, angle } = window.__tf3Viewer.view;
+        return [Number(cx.toFixed(1)), Number(cy.toFixed(1)), Number(z.toFixed(2)), angle];
+      });
+      assert.deepEqual(recipientCam, [-22.5, 19.5, 0.55, 60]);
+    } finally { await recipientContext.close(); }
+  } finally { await context.close(); }
 });

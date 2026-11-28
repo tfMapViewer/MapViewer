@@ -34,6 +34,7 @@ const json = (path, opts = {}) => fetch(base + path, { ...opts, headers: { 'Cont
 before(async () => {
   dir = await mkdtemp(join(tmpdir(), 'tf3-test-'));
   process.env.DATA_DIR = dir;
+  process.env.ENGLISH_HOSTS = 'localhost';
   ({ server } = await import('../server/server.js'));
   await new Promise(ok => server.listen(0, '127.0.0.1', ok));
   base = 'http://127.0.0.1:' + server.address().port;
@@ -127,18 +128,30 @@ test('only the owner can unlist or delete', async () => {
   const m = await (await publish(fakeMap(1), { title: '城<& $&', author: '测试作者', sourceName: 'private-source.sav' })).json();
   const pageUrl = base + '/m/' + m.id;
   const discoverable = async listed => {
-    const board = await (await fetch(base + '/community')).text();
-    const xml = await (await fetch(base + '/sitemap.xml')).text();
-    assert.equal(board.includes('href="/m/' + m.id + '"'), listed);
-    assert.equal(xml.includes('<loc>http://localhost:8091/m/' + m.id + '</loc>'), listed);
-    for (const body of [board, xml]) {
-      assert.ok(!body.includes(m.ownerToken) && !body.includes('private-source.sav'));
+    for (const origin of [base, base.replace('127.0.0.1', 'localhost')]) {
+      const board = await (await fetch(origin + '/community')).text();
+      const xml = await (await fetch(origin + '/sitemap.xml')).text();
+      assert.equal(board.includes('href="/m/' + m.id + '"'), listed);
+      assert.equal(xml.includes('<loc>' + origin + '/m/' + m.id + '</loc>'), listed);
+      for (const body of [board, xml]) {
+        assert.ok(!body.includes(m.ownerToken) && !body.includes('private-source.sav'));
+      }
+      const robots = await (await fetch(origin + '/robots.txt')).text();
+      assert.ok(robots.includes('Sitemap: ' + origin + '/sitemap.xml'));
+      const response = await fetch(origin + '/m/' + m.id);
+      const body = await response.text();
+      if (listed) {
+        assert.ok(body.includes('rel="canonical" href="' + origin + '/m/' + m.id + '"'));
+      } else {
+        assert.equal(response.headers.get('x-robots-tag'), 'noindex');
+        assert.doesNotMatch(body, /测试作者|og:image|rel="canonical"/);
+      }
     }
   };
   await discoverable(true);
   const publicPage = await fetch(pageUrl + '?tracking=1', { headers: { 'x-forwarded-host': 'bogus.invalid' } });
   const html = await publicPage.text();
-  assert.ok(html.includes('<link rel="canonical" href="http://localhost:8091/m/' + m.id + '">'));
+  assert.ok(html.includes('<link rel="canonical" href="' + base + '/m/' + m.id + '">'));
   assert.ok(html.includes('城&lt;&amp; $&amp;') && !html.includes('bogus.invalid'));
   assert.equal((await json(`/api/maps/${m.id}`, { method: 'DELETE', headers: { authorization: 'Bearer wrong' } })).status, 403);
   const p = await (await json(`/api/maps/${m.id}`, { method: 'PATCH', body: { listed: false }, headers: { authorization: 'Bearer ' + m.ownerToken } })).json();
@@ -256,7 +269,7 @@ test('typed analytics accept only event-specific fields; local opens deduplicate
 
 test('crawl instructions allow private pages to return noindex', async () => {
   const robots = await (await fetch(base + '/robots.txt')).text();
-  assert.ok(robots.includes('Sitemap: http://localhost:8091/sitemap.xml'));
+  assert.ok(robots.includes('Sitemap: ' + base + '/sitemap.xml'));
   for (const path of ['/local', '/mine']) {
     const response = await fetch(base + path, { method: 'HEAD' });
     assert.equal(response.status, 200);
@@ -277,10 +290,31 @@ test('HTML pagination reaches older listed maps and excludes link-only maps', as
     assert.ok(!first.includes('Page000025') && !first.includes('Page000000'));
     const next = await (await fetch(base + '/community?page=2')).text();
     assert.ok(next.includes('href="/m/Page000000"') && !next.includes('Page000025'));
-    assert.ok(next.includes('rel="canonical" href="http://localhost:8091/community?page=2"'));
+    assert.ok(next.includes('rel="canonical" href="' + base + '/community?page=2"'));
     assert.equal((await fetch(base + '/community?page=99999')).status, 404);
   } finally {
     db.prepare("DELETE FROM maps WHERE id GLOB 'Page[0-9][0-9][0-9][0-9][0-9][0-9]'").run();
+    db.close();
+  }
+});
+
+test('sitemap indexes and shards keep the requesting host', async () => {
+  const db = new DatabaseSync(join(dir, 'app.db'));
+  try {
+    db.exec(`WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n<40001)
+      INSERT INTO maps (id, title, owner_hash, created_at, bytes, stats)
+      SELECT printf('Shard%05d', n), '', '', 1, 0, '{}' FROM nums`);
+    for (const origin of [base, base.replace('127.0.0.1', 'localhost')]) {
+      const index = await (await fetch(origin + '/sitemap.xml')).text();
+      assert.ok(index.includes('<sitemapindex'));
+      for (const n of [1, 2]) assert.ok(index.includes('<loc>' + origin + '/sitemap-' + n + '.xml</loc>'));
+      const last = await (await fetch(origin + '/sitemap-2.xml')).text();
+      const locations = Array.from(last.matchAll(/<loc>([^<]+)<\/loc>/g), m => m[1]);
+      assert.ok(locations.length && locations.every(url => url.startsWith(origin + '/m/')));
+      assert.equal((await fetch(origin + '/sitemap-3.xml')).status, 404);
+    }
+  } finally {
+    db.exec("DELETE FROM maps WHERE id GLOB 'Shard[0-9][0-9][0-9][0-9][0-9]'");
     db.close();
   }
 });

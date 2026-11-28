@@ -235,8 +235,8 @@ test('module import graph enforces parser / shared contract / viewer / client ad
     for (const dep of deps) {
       if (!dep.target) continue; // node:* built-ins
       assert.ok(
-        dep.target.startsWith('server/') || dep.target.startsWith('dist/node/shared/'),
-        `${rel} must only import server/* or dist/node/shared/*, found ${dep.spec} (${dep.kind})`,
+        dep.target.startsWith('server/') || dep.target.startsWith('dist/node/shared/') || ['dist/node/i18n/payload.js', 'dist/node/i18n/request-language.js'].includes(dep.target),
+        `${rel} must only import server modules, shared data modules or the payload error dictionary, found ${dep.spec} (${dep.kind})`,
       );
     }
   }

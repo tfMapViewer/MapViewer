@@ -1303,7 +1303,7 @@ export async function parseSave(
         [sx, sy] = center; np = 1;
       }
       const city: CityRecord = {
-        name: name || '未命名城市',
+        name: name || '',
         x: Math.round(sx / np * 10) / 10,
         y: Math.round(sy / np * 10) / 10,
         buildings: list.length,

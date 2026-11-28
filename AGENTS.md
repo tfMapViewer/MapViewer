@@ -20,7 +20,7 @@ Players open a Transport Fever 3 `.sav` in the browser, preview the map, publish
 - Buildings: the parser reads the save's model table (`str namespace, str path, u32 index`) and every instance record (`u32 index, float[16] world matrix`). The matrix already composes construction, slot and in-module transforms, and only the variant the game picked is instanced. The renderer draws each SVG with `transform(matrix)` then `scale(1,-1)`, because SVG y = -model y. Models without a plan but with a manifest bounding box are drawn as simplified footprints. The old grid-based station drawing is used only where neither covers, e.g. maps published before instances existed.
 - `index.html` + `src/client/app.ts` + `src/viewer/viewer-page.ts`: SPA with routes `/`, `/community`, `/mine`, `/local`, `/m/:id`. Owner tokens live only in `localStorage`. The viewer chunk and map localization dictionary are dynamically imported only when opening `/local`, `/m/:id`, or a local save.
 - `dist/` (build output, ignored by Git): `npm run build` compiles shared Node ESM modules to `dist/node/` (`tsconfig.node.json`) and bundles the browser app with Vite into `dist/client/` (`index.html` + content-hashed `/bundle/*`). Static runtime assets stay in `public/`.
-- `server/server.js`: zero-dependency Node (>= 22.13) server using `node:http` and `node:sqlite`. Imports only `dist/node/shared/` (never the save parser or viewer). Serves `dist/client/` (immutable cache on `/bundle/*`) and static assets from `public/`. Payloads are stored in `DATA_DIR/maps/<id>.tf3map` plus a `.webp` thumbnail. Metadata and votes are in `DATA_DIR/app.db`. The server re-decodes each upload to validate it and compute its stats.
+- `server/server.js`: zero-dependency Node (>= 22.13) server using `node:http` and `node:sqlite`. Imports the compiled shared contract and the payload error dictionary in `dist/node/i18n/`. Serves `dist/client/` (immutable cache on `/bundle/*`) and static assets from `public/`. Payloads are stored in `DATA_DIR/maps/<id>.tf3map` plus a `.webp` thumbnail. Metadata and votes are in `DATA_DIR/app.db`. The server re-decodes each upload to validate it and compute its stats.
 - Local design studies (`hero-option-*.html`, `preview-immersive.html`) and format research (`tf3-experiments/`) are ignored.
 
 ## Map rendering layers
@@ -51,6 +51,10 @@ Keep the namespace in construction and model IDs when reading modded saves. Use 
 ## Env vars
 `PORT`, `HOST`, `DATA_DIR`, `MAX_UPLOAD_MB` (64), `TRUST_PROXY=1` (behind a reverse proxy), `ADMIN_TOKEN` (a Bearer token that can unlist or delete any map), `PUBLISH_PER_HOUR` (20 per IP), `VOTES_PER_HOUR` (300 per IP).
 
+Set `ENGLISH_HOSTS` on the built server to a comma-separated list of English hostnames without ports. All other hosts default to Simplified Chinese. The header language selector overrides the default for the current host using the tf3_lang cookie. The reverse proxy should preserve the public `Host` header. Both languages use the same build, map IDs and database. Owner tokens stay in the browser storage of the origin used to publish.
+
+For a local check, run `npm run build` and then `ENGLISH_HOSTS=localhost HOST=127.0.0.1 PORT=8091 DATA_DIR=/tmp/tf3-bilingual npm start`. Open `http://localhost:8091` in English and `http://127.0.0.1:8091` in Chinese. The Chromium test in `test/lazy-open.test.js` selects a ZIP member, exports a PNG, publishes a map and opens its link on both hosts.
+
 The first release opens local .sav and .zip files. Mod Hub downloads are disabled, including when a mod.io API key is configured.
 
 ## Notes
@@ -60,4 +64,4 @@ The first release opens local .sav and .zip files. Mod Hub downloads are disable
 
 ## Game resource names
 - Edit map label dictionaries in `src/viewer/locales/` and resource key mappings in `src/shared/tables/`. Redistribution permission for the source translations has not been verified.
-- Keep saved names verbatim. Resolve resource types by scoped path, and mission facility names by the enabled mission and verified entity ID. Map labels use a per-language subset; the viewer interface remains in Chinese.
+- Keep saved names verbatim. Resolve resource types by scoped path, and mission facility names by the enabled mission and verified entity ID. The viewer loads the official resource dictionary for the current site when a map opens.

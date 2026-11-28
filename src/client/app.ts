@@ -1,3 +1,4 @@
+import { ui } from '../viewer/site-language.ts';
 import { pageVisit } from './traffic.ts';
 import {
   $,
@@ -17,13 +18,50 @@ import type { SaveInput, SaveLoadCallbacks, SaveLoadTask } from './save-loader.t
 import type { LeaderboardResponse, PublicMapRecord } from '../shared/types.ts';
 import type { ViewerController } from '../viewer/viewer-page.ts';
 
+const language = $<HTMLSelectElement>('#site-language');
+language.add(new Option('简体中文', 'zh-CN'));
+language.add(new Option('English', 'en'));
+language.value = document.documentElement.lang;
+language.hidden = false;
+let resumeAfterReload: unknown = history.state?.resumePreview ?? null;
+if (resumeAfterReload) {
+  const { resumePreview: _ignored, ...entry } = history.state;
+  history.replaceState(entry, '');
+}
+function applyLanguage(lang: string): void {
+  document.cookie = `tf3_lang=${lang}; Path=/; Max-Age=31536000; SameSite=Lax`;
+  location.reload();
+}
 let viewing = 0;
 let openRequest = 0;
+let pendingOpenRequest: number | null = null;
 let viewerModulePromise: Promise<ViewerController> | null = null;
 let viewerInstance: ViewerController | null = null;
 type SaveLoaderModule = typeof import('./save-loader.ts');
 let saveLoaderPromise: Promise<SaveLoaderModule> | null = null;
 let saveLoaderModule: SaveLoaderModule | null = null;
+
+language.onchange = () => {
+  const selected = language.value;
+  language.value = document.documentElement.lang;
+  if (selected === document.documentElement.lang) return;
+  if (pendingOpenRequest !== null && pendingOpenRequest === openRequest) {
+    toast(ui('正在打开存档，请等待读取完成后再切换语言。', 'Opening save. Wait until it finishes before switching languages.'));
+    return;
+  }
+  const decision = viewerInstance?.prepareLanguageChange(selected);
+  if (decision === 'blocked' || decision === 'deferred') return;
+  if (resumeAfterReload) {
+    try {
+      const base = history.state && typeof history.state === 'object' ? history.state : {};
+      history.replaceState({ ...base, resumePreview: resumeAfterReload }, '');
+    } catch {
+      toast(ui('浏览器无法保存当前预览，请稍后再切换语言。', 'Your browser could not save this preview. Try switching languages later.'));
+      return;
+    }
+  }
+  applyLanguage(selected);
+};
 
 function loadSaveLoader(): Promise<SaveLoaderModule> {
   if (saveLoaderModule) return Promise.resolve(saveLoaderModule);
@@ -52,7 +90,7 @@ function openSave(input: SaveInput, callbacks: SaveLoadCallbacks): SaveLoadTask 
     })
     .catch(() => {
       if (!cancelled) {
-        overlay(undefined, '加载失败：存档解析组件未能加载，请刷新页面重试。', null, true, chunkFailOpts);
+        overlay(undefined, ui('加载失败：存档解析组件未能加载，请刷新页面重试。', 'Could not load the save reader. Refresh the page to try again.'), null, true, chunkFailOpts);
       }
     });
   return {
@@ -79,6 +117,7 @@ function loadViewer(): Promise<ViewerController> {
       route,
       getViewingTicket: () => viewing,
       openSave,
+      applyLanguage,
     });
     return viewerInstance;
   }).catch(err => {
@@ -107,7 +146,7 @@ $('#meta-toggle').onclick = e => {
   const button = e.currentTarget as HTMLButtonElement;
   const expanded = button.getAttribute('aria-expanded') !== 'true';
   button.setAttribute('aria-expanded', String(expanded));
-  button.textContent = expanded ? '收起' : '详情';
+  button.textContent = expanded ? ui('收起', 'Collapse') : ui('详情', 'Details');
 };
 
 // ---- leaderboard
@@ -121,7 +160,7 @@ function card(m: PublicMapRecord, rank?: number): HTMLElement {
     { class: 'card' },
     h(
       'a',
-      { class: 'thumb', href: '/m/' + m.id, 'data-link': true, 'aria-label': '查看 ' + m.title },
+      { class: 'thumb', href: '/m/' + m.id, 'data-link': true, 'aria-label': ui('查看 ', 'View ') + m.title },
       thumb,
       rank ? h('span', { class: 'rank' }, '#' + rank) : null,
       h('span', { class: 'size' }, size),
@@ -163,7 +202,7 @@ function loadBoard(): void {
   board.replaceChildren();
   pages.replaceChildren();
   if (page > 1) {
-    pages.append(h('a', { class: 'btn', href: communityPath(page - 1, sort), 'data-link': true }, '上一页'));
+    pages.append(h('a', { class: 'btn', href: communityPath(page - 1, sort), 'data-link': true }, ui('上一页', 'Previous page')));
   }
   scroller.scrollTop = 0;
   $$('.tabs button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.sort === sort)));
@@ -179,7 +218,7 @@ function loadBoard(): void {
       const { total, maps } = await api<LeaderboardResponse>(`/api/maps?sort=${sort}&offset=${offset}&limit=${boardPageSize}`);
       if (ticket !== viewing) return;
       if (offset === start && page > 1 && offset >= total) {
-        showError('页面不存在', '这个社区地图分页已不存在。');
+        showError(ui('页面不存在', 'Page not found'), ui('这个社区地图分页已不存在。', 'This community maps page does not exist.'));
         return;
       }
       for (const [index, map] of maps.entries()) {
@@ -238,7 +277,7 @@ async function renderMine(): Promise<void> {
       return makeCard();
     } catch (e: unknown) {
       if ((e as ApiError)?.status === 404) { mine.remove(entry.id); return null; }
-      return h('article', { class: 'card' }, h('div', { class: 'body' }, h('h3', {}, entry.title), h('div', { class: 'muted' }, e instanceof Error ? e.message : '加载失败')));
+      return h('article', { class: 'card' }, h('div', { class: 'body' }, h('h3', {}, entry.title), h('div', { class: 'muted' }, e instanceof Error ? e.message : ui('加载失败', 'Could not load'))));
     }
   }));
   if (ticket !== viewing) return;
@@ -257,13 +296,14 @@ const resumeHosts: Record<string, string> = {
 function showPage(id: string): void {
   if (id === 'community' || id === 'mine') {
     const { page, sort } = communityRoute();
-    const sortLabel = sort === 'hot' ? ' · 热门' : sort === 'top' ? ' · 净赞最多' : '';
-    const label = id === 'mine' ? '我的发布' : '社区地图' + sortLabel + (page > 1 ? ' · 第' + page + '页' : '');
-    document.title = label + ' · 狂热运输3存档查看器';
+    const sortLabel = sort === 'hot' ? ui(' · 热门', ' · Trending') : sort === 'top' ? ui(' · 净赞最多', ' · Top rated') : '';
+    const pageLabel = page > 1 ? ui(` · 第${page}页`, ` · Page ${page}`) : '';
+    const label = id === 'mine' ? ui('我的发布', 'My maps') : ui('社区地图', 'Community maps') + sortLabel + pageLabel;
+    document.title = label + ui(' · 狂热运输3存档查看器', ' · Transport Fever 3 Save Viewer');
   }
   const resumeHost = resumeHosts[id];
   const resume = $('#resume-local');
-  resume.hidden = !resumeHost || !(viewerInstance?.canResumeLocal() ?? false);
+  resume.hidden = !resumeHost || !(resumeAfterReload || viewerInstance?.canResumeLocal());
   if (resumeHost) $(resumeHost).after(resume);
   $$('.page').forEach(p => { p.hidden = p.id !== id; });
   for (const link of $$('.top a[data-link]')) {
@@ -276,7 +316,7 @@ function showError(title: string, text: string): void {
   showPage('error');
   $('#error-title').textContent = title;
   $('#error-text').textContent = text;
-  document.title = title + ' · 狂热运输3存档查看器';
+  document.title = title + ui(' · 狂热运输3存档查看器', ' · Transport Fever 3 Save Viewer');
 }
 
 function navigate(path: string, replace = false, state: unknown = null): void {
@@ -285,7 +325,11 @@ function navigate(path: string, replace = false, state: unknown = null): void {
 }
 
 $('#resume-local').onclick = () => {
-  viewerInstance?.resumeLocal();
+  if (resumeAfterReload) {
+    const entry = resumeAfterReload;
+    resumeAfterReload = null;
+    navigate('/local', false, entry);
+  } else viewerInstance?.resumeLocal();
 };
 
 function showViewerShell(title: string, source: string, status: string): void {
@@ -298,16 +342,19 @@ function showViewerShell(title: string, source: string, status: string): void {
   overlay(source, status, null);
 }
 
-const chunkFailOpts = { canChooseSave: false, retryLabel: '刷新页面', reload: true } as const;
+const chunkFailOpts = { canChooseSave: false, retryLabel: ui('刷新页面', 'Refresh page'), reload: true } as const;
 
 function openFile(file: File | undefined): void {
   if (!file) return;
   if (!/\.(sav|zip)$/i.test(file.name)) {
-    toast('请选择 .sav 存档或含存档的 .zip 文件');
+    toast(ui('请选择 .sav 存档或含存档的 .zip 文件', 'Choose a .sav file or a .zip containing a save.'));
     return;
   }
   const confirmed = Boolean(viewerInstance);
+  const hasResumablePreview = Boolean(resumeAfterReload) && !(viewerInstance?.canResumeLocal() ?? false);
   if (viewerInstance && !viewerInstance.confirmReplaceLocal()) return;
+  if (hasResumablePreview && !confirm(ui('打开其他存档会替换当前未发布的预览。继续吗？', 'Replace the current unpublished preview with another save?'))) return;
+  resumeAfterReload = null;
   const request = ++openRequest;
   if (viewerInstance && saveLoaderModule) {
     viewerInstance.startPreview(file, file.name, { confirmed });
@@ -315,7 +362,8 @@ function openFile(file: File | undefined): void {
   }
   // Supersede any in-flight route load waiting on the same viewer module promise.
   viewing++;
-  showViewerShell(file.name, file.name, '正在准备地图查看器');
+  pendingOpenRequest = request;
+  showViewerShell(file.name, file.name, ui('正在准备地图查看器', 'Preparing map viewer'));
   Promise.all([loadViewer(), loadSaveLoader()])
     .then(([viewer]) => {
       if (request !== openRequest) return;
@@ -324,9 +372,12 @@ function openFile(file: File | undefined): void {
     .catch(() => {
       if (request !== openRequest) return;
       const text = viewerInstance
-        ? '加载失败：存档解析组件未能加载，请刷新页面重试。'
-        : '加载失败：查看器组件未能加载，请刷新页面重试。';
+        ? ui('加载失败：存档解析组件未能加载，请刷新页面重试。', 'Could not load the save reader. Refresh the page to try again.')
+        : ui('加载失败：查看器组件未能加载，请刷新页面重试。', 'Could not load the viewer. Refresh the page to try again.');
       overlay(file.name, text, null, true, chunkFailOpts);
+    })
+    .finally(() => {
+      if (pendingOpenRequest === request) pendingOpenRequest = null;
     });
 }
 
@@ -340,19 +391,20 @@ function route(): void {
   }
   const path = location.pathname;
   pageVisit(path);
-  document.title = '狂热运输3存档查看器';
+  document.title = ui('狂热运输3存档查看器', 'Transport Fever 3 Save Viewer');
   openRequest++;
+  pendingOpenRequest = null;
   const ticket = ++viewing;
   viewerInstance?.onRouteChange(path);
-  $('#meta-toggle').textContent = '详情';
+  $('#meta-toggle').textContent = ui('详情', 'Details');
   $('#meta-toggle').setAttribute('aria-expanded', 'false');
   saveHelp.open = false;
   let m: RegExpMatchArray | null;
-  if (path === '/') showPage('home');
+  if (['/', '/index.html', '/index.en.html'].includes(path)) showPage('home');
   else if (path === '/community') {
     const { page } = communityRoute();
     if ($('main').dataset.status === '404' || !Number.isSafeInteger(page) || page < 1) {
-      showError('页面不存在', '请检查社区地图分页地址。');
+      showError(ui('页面不存在', 'Page not found'), ui('请检查社区地图分页地址。', 'Check the page number in the URL.'));
     } else {
       showPage('community');
       loadBoard();
@@ -363,26 +415,26 @@ function route(): void {
     if (viewerInstance) {
       viewerInstance.renderLocal();
     } else {
-      showViewerShell('本地预览', '本地预览', '正在准备地图查看器');
+      showViewerShell(ui('本地预览', 'Local preview'), ui('本地预览', 'Local preview'), ui('正在准备地图查看器', 'Preparing map viewer'));
       loadViewer()
         .then(viewer => { if (ticket === viewing) viewer.renderLocal(); })
         .catch(() => {
-          if (ticket === viewing) overlay('本地预览', '加载失败：查看器组件未能加载，请刷新页面重试。', null, true, chunkFailOpts);
+          if (ticket === viewing) overlay(ui('本地预览', 'Local preview'), ui('加载失败：查看器组件未能加载，请刷新页面重试。', 'Could not load the viewer. Refresh the page to try again.'), null, true, chunkFailOpts);
         });
     }
   } else if ((m = path.match(/^\/m\/([A-Za-z0-9]+)$/))) {
     const id = m[1];
-    showViewerShell('正在加载…', '分享地图', '正在获取地图信息');
+    showViewerShell(ui('正在加载…', 'Loading…'), ui('分享地图', 'Shared map'), ui('正在获取地图信息', 'Loading map details'));
     // Start metadata fetch and viewer bundle load concurrently to eliminate waterfall latency.
     const metaPromise = api<PublicMapRecord>('/api/maps/' + id);
     metaPromise.catch(() => {});
     loadViewer()
       .then(viewer => { if (ticket === viewing) viewer.renderShared(id, ticket, metaPromise); })
       .catch(() => {
-        if (ticket === viewing) overlay('分享地图', '加载失败：查看器组件未能加载，请刷新页面重试。', null, true, chunkFailOpts);
+        if (ticket === viewing) overlay(ui('分享地图', 'Shared map'), ui('加载失败：查看器组件未能加载，请刷新页面重试。', 'Could not load the viewer. Refresh the page to try again.'), null, true, chunkFailOpts);
       });
   } else {
-    showError('页面不存在', '请检查链接是否完整。');
+    showError(ui('页面不存在', 'Page not found'), ui('请检查链接是否完整。', 'Check that the link is complete.'));
   }
 }
 
@@ -424,7 +476,7 @@ document.addEventListener('dragend', endDrag);
 document.addEventListener('dragover', e => {
   if (!e.dataTransfer?.types.includes('Files')) return;
   e.preventDefault();
-  $('.drag-veil').textContent = coverDrop() ? '松开即可设为地图封面' : '松开即可打开存档';
+  $('.drag-veil').textContent = coverDrop() ? ui('松开即可设为地图封面', 'Drop to set map cover') : ui('松开即可打开存档', 'Drop to open save');
   document.body.classList.add('dragging');
 });
 document.addEventListener('dragleave', e => { if (!e.relatedTarget) endDrag(); });

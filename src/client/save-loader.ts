@@ -1,3 +1,5 @@
+import { englishReaderMessage } from '../i18n/reader.ts';
+import { englishSite, ui } from '../viewer/site-language.ts';
 import { sweepTempFiles } from '../parser/opfs-temp.ts';
 import type { MapData, MapSnapshot, MainToWorkerMessage, WorkerToMainMessage } from '../shared/types.ts';
 
@@ -37,7 +39,7 @@ function scheduleTempSweep(): void {
   })();
 }
 
-const WORKER_START_ERROR = '无法打开存档，请刷新页面重试，或使用最新版浏览器。';
+const WORKER_START_ERROR = ui('无法打开存档，请刷新页面重试，或使用最新版浏览器。', 'Could not open the save. Refresh the page or try an up-to-date browser.');
 
 export function startSaveWorker(input: SaveInput, callbacks: SaveLoadCallbacks): SaveLoadTask {
   let active = true;
@@ -67,8 +69,8 @@ export function startSaveWorker(input: SaveInput, callbacks: SaveLoadCallbacks):
       switch (data.type) {
         case 'source': callbacks.onSourceName(data.name); break;
         case 'choices': callbacks.onChoices(data.names); break;
-        case 'progress': callbacks.onProgress(data.progress, data.fraction ?? null); break;
-        case 'error': stop(Boolean(data.needsSweep)); callbacks.onError(data.error); break;
+        case 'progress': callbacks.onProgress(englishSite ? englishReaderMessage(data.progress) : data.progress, data.fraction ?? null); break;
+        case 'error': stop(Boolean(data.needsSweep)); callbacks.onError(englishSite ? englishReaderMessage(data.error) : data.error); break;
         case 'result': stop(Boolean(data.needsSweep)); callbacks.onResult(data.result, data.snapshot); break;
       }
     };
