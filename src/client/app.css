@@ -127,6 +127,19 @@ body:has(#home:not([hidden])) #open-file { display: none; }
 .linkish:hover, #save-help[open] > summary { color: var(--text); text-decoration-color: var(--focus); }
 .help-pop { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%); width: min(440px, 90vw); padding: 12px 14px; text-align: left; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); font-size: 12.5px; line-height: 1.7; z-index: 3; overflow-wrap: anywhere; }
 .home-footer { padding: 12px 22px; color: var(--muted); font-size: 13px; }
+.site-footer {
+  position: fixed;
+  bottom: env(safe-area-inset-bottom, 0px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  color: white;
+  font-size: 12px;
+  line-height: 16px;
+  text-shadow: 0 1px 3px #000, 0 0 2px #000;
+}
+.site-footer a { display: inline-block; padding: 1px 4px; }
+.site-footer a:hover { text-decoration: underline; }
 .home-footer a:hover { color: var(--text); }
 .drag-veil { position: fixed; inset: 10px; z-index: 10; display: none; place-items: center; border: 2px dashed var(--focus); border-radius: 20px; background: #0f1518db; font-size: 22px; pointer-events: none; }
 body.dragging .drag-veil { display: grid; }
@@ -834,4 +847,50 @@ button.stop-pill[aria-current=location] { border-color: var(--focus); background
   .top { flex-wrap: wrap; gap: 4px 8px; }
   .top nav { margin-left: auto; }
   :lang(en) .dock { flex-wrap: wrap; }
+}
+
+.community-ad {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  padding: 16px 0;
+  color: var(--muted);
+}
+.community-ad small { font-size: 12px; }
+.community-ad div {
+  display: grid;
+  place-items: center;
+  width: min(100%, 728px);
+  min-height: 90px;
+  border: 1px dashed var(--border);
+  font-size: 14px;
+}
+@media (max-width: 600px) {
+  .community-ad div { min-height: 50px; }
+}
+
+.privacy-policy { max-width: 46rem; margin: auto; display: grid; gap: 10px; }
+.privacy-heading {
+  position: sticky;
+  top: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-block: 4px;
+  background: var(--bg);
+}
+.privacy-policy h2 { margin-top: 12px; }
+.privacy-policy a, #stats-prompt a { text-decoration: underline; }
+#stats-prompt { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--border); }
+#stats-prompt a { display: inline-block; }
+#stats-prompt p { flex: 1 1 24rem; }
+@media (max-width: 580px) { .top nav { max-width: 100%; flex-wrap: wrap; } }
+
+@media (max-width: 760px) {
+  .site-footer { font-size: 11px; line-height: 13px; }
+}
+
+@media (min-width: 761px) {
+  main:has(#viewer:not([hidden])) .site-footer { bottom: calc(var(--edge) + 6px); }
 }

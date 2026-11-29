@@ -144,6 +144,9 @@ export function overlay(
   if (fraction == null) bar.removeAttribute('value'); else bar.value = fraction;
 }
 
+// The first successful vote sets an HttpOnly cookie shared by every card on this page.
+let pendingVotes = Promise.resolve();
+
 export function voteButtons(m: PublicMapRecord, onChange?: (m: PublicMapRecord) => void): HTMLElement {
   if (!m.listed) return h('span', { class: 'muted' }, ui('仅链接可见', 'Unlisted'));
   const box = h('span', { class: 'votes' });
@@ -151,14 +154,15 @@ export function voteButtons(m: PublicMapRecord, onChange?: (m: PublicMapRecord) 
     h('button', { class: 'vote up' + (m.myVote === 1 ? ' on' : ''), title: ui('赞', 'Upvote'), onclick: () => cast(1) }, '▲ ' + m.up),
     h('button', { class: 'vote down' + (m.myVote === -1 ? ' on' : ''), title: ui('踩', 'Downvote'), onclick: () => cast(-1) }, '▼ ' + m.down),
   );
-  async function cast(v: 1 | -1): Promise<void> {
-    try {
-      Object.assign(m, await api<PublicMapRecord>(`/api/maps/${m.id}/vote`, { method: 'POST', json: { value: m.myVote === v ? 0 : v } }));
+  function cast(v: 1 | -1): void {
+    pendingVotes = pendingVotes.then(async () => {
+      const value = m.myVote === v ? 0 : v;
+      Object.assign(m, await api<PublicMapRecord>(`/api/maps/${m.id}/vote`, { method: 'POST', json: { value } }));
       draw();
       onChange?.(m);
-    } catch (e: unknown) {
+    }).catch((e: unknown) => {
       toast(e instanceof Error ? e.message : ui('操作失败', 'Action failed'));
-    }
+    });
   }
   draw();
   return box;

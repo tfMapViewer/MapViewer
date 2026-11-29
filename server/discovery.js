@@ -51,6 +51,10 @@ export function discovery(store) {
         '找到《狂热运输3》的存档位置，在浏览器中打开 .sav 文件，查看铁路、公路、车站和产业分布，导出地图或分享链接。',
         'Find your Transport Fever 3 save files and open a .sav file in your browser to explore railways, roads, stations, and industries. Export a map image or share a link.',
       );
+    } else if (path === '/privacy') {
+      section = 'privacy';
+      title = text('隐私与 Cookie', 'Privacy & cookies') + ' · ' + brand;
+      description = text('浏览器存储、地图发布和本站统计设置。', 'Browser storage, map publishing and site statistics preferences.');
     } else if (path === '/community') {
       const n = Number(url.searchParams.get('page') ?? 1);
       const sort = normalizeSort(url.searchParams.get('sort'));

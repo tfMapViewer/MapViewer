@@ -96,9 +96,10 @@ function parseCookies(header) {
   return out;
 }
 
-function voterOf(request, url, trustProxy) {
+function voterOf(request, url, trustProxy, create = false) {
   const existing = parseCookies(request.headers.get('cookie')).tf3v;
   if (existing && VOTER_RE.test(existing)) return { id: existing, cookie: null };
+  if (!create) return { id: '', cookie: null };
   const id = randomBytes(18).toString('base64url');
   const secure = url.protocol === 'https:' || (trustProxy && request.headers.get('x-forwarded-proto') === 'https');
   const cookie = `tf3v=${id}; Path=/; Max-Age=63072000; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
@@ -297,6 +298,7 @@ export function createApp(options) {
   const adminHash = adminToken ? sha256Hex(adminToken) : '';
   const englishRequest = siteLanguageResolver(englishHosts, { defaultEnglish });
   const isPreviewHost = hostMatcher(indexableHosts);
+  const adsTxtHosts = new Set((options.adsTxtHosts || '').toLowerCase().split(',').map(host => host.trim()).filter(Boolean));
   const searchPages = discovery(store);
 
   function jsonResponse(data, status = 200, extraHeaders = {}) {
@@ -479,7 +481,7 @@ export function createApp(options) {
       return handleBlob(request, await blobs.getThumb(id), 'public, no-cache');
     }
 
-    const who = voterOf(request, url, trustProxy);
+    const who = voterOf(request, url, trustProxy, sub === 'vote' && method === 'POST');
     const row = await store.getMap(id, who.id);
     if (!row) throw new HttpError(404, '地图不存在或已被作者删除');
 
@@ -539,6 +541,13 @@ export function createApp(options) {
         const res = jsonResponse({ ok: true }, 200);
         return request.method === 'HEAD' ? new Response(null, { status: 200, headers: res.headers }) : res;
       }
+      if (url.pathname === '/ads.txt' && adsTxtHosts.has(url.hostname) && /^pub-\d{16}$/.test(options.adsTxtPublisher || '')) {
+        const headers = new Headers(SECURITY_HEADERS);
+        headers.set('Content-Type', 'text/plain; charset=utf-8');
+        headers.set('Cache-Control', 'no-cache');
+        const record = `google.com, ${options.adsTxtPublisher}, DIRECT, f08c47fec0942fa0\n`;
+        return new Response(request.method === 'HEAD' ? null : record, { headers });
+      }
       if (url.pathname === '/robots.txt') {
         const headers = new Headers(SECURITY_HEADERS);
         headers.set('Content-Type', 'text/plain; charset=utf-8');
@@ -563,9 +572,12 @@ export function createApp(options) {
       if (url.pathname === '/index.html' || url.pathname === '/index.en.html') {
         url.pathname = '/';
       }
-      if (url.pathname === '/' || /^\/(m\/[^/]+|local|mine|community)$/.test(url.pathname)) {
+      if (url.pathname === '/' || /^\/(m\/[^/]+|local|mine|community|privacy)$/.test(url.pathname)) {
         const english = englishRequest(request);
-        const shell = await assets.readHtmlShell(english, url);
+        let shell = await assets.readHtmlShell(english, url);
+        if (options.adsenseMode === 'preview') {
+          shell = shell.replace('</head>', '<meta name="tf3-community-ad" content="preview"></head>');
+        }
         const rendered = await searchPages.page(url, shell, url.origin, english);
         const body = asyncPublisher
           ? rendered.body.replace('</head>', '<meta name="tf3-async-publish" content="1"></head>')

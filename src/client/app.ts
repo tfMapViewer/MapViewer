@@ -1,5 +1,5 @@
 import { ui } from '../viewer/site-language.ts';
-import { pageVisit } from './traffic.ts';
+import { pageVisit, statisticsChoice, setStatisticsChoice } from './traffic.ts';
 import { forgetPublication, pendingPublications, publicationLabel, publicationStatus } from './publication.ts';
 import {
   $,
@@ -24,6 +24,20 @@ language.add(new Option('简体中文', 'zh-CN'));
 language.add(new Option('English', 'en'));
 language.value = document.documentElement.lang;
 language.hidden = false;
+function refreshPrivacySettings(): void {
+  const choice = statisticsChoice();
+  $('#stats-prompt').hidden = Boolean(choice) || location.pathname === '/privacy';
+  $('#stats-status').textContent = choice === 'allow'
+    ? ui('当前已允许使用统计。', 'Usage statistics are on.')
+    : ui('当前仅启用必要功能。', 'Only necessary features are enabled.');
+}
+for (const button of $$('[data-stats]')) {
+  button.onclick = () => {
+    setStatisticsChoice(button.dataset.stats === 'allow');
+    refreshPrivacySettings();
+  };
+}
+window.addEventListener('pageshow', refreshPrivacySettings);
 let resumeAfterReload: unknown = history.state?.resumePreview ?? null;
 if (resumeAfterReload) {
   const { resumePreview: _ignored, ...entry } = history.state;
@@ -191,6 +205,7 @@ function communityPath(page: number, sort: string): string {
   return '/community' + (query.size ? '?' + query : '');
 }
 
+const previewCommunityAd = document.querySelector('meta[name="tf3-community-ad"]')?.getAttribute('content') === 'preview';
 let boardObserver: IntersectionObserver | undefined;
 function loadBoard(): void {
   const ticket = viewing;
@@ -226,6 +241,12 @@ function loadBoard(): void {
         if (seen.has(map.id)) continue;
         seen.add(map.id);
         board.append(card(map, sort === 'new' ? 0 : offset + index + 1));
+      }
+      if (previewCommunityAd && offset === start && seen.size >= 4) {
+        const after = board.children[3];
+        void import('./adsense-preview.ts').then(({ communityAdPreview }) => {
+          if (ticket === viewing && after.isConnected) after.after(communityAdPreview());
+        }).catch(() => { /* A blocked preview must not interrupt the board. */ });
       }
       offset += maps.length;
       finished = maps.length === 0 || offset >= total;
@@ -329,6 +350,7 @@ const resumeHosts: Record<string, string> = {
 };
 
 function showPage(id: string): void {
+  if (id !== 'community') document.querySelector('.community-ad')?.remove();
   if (id === 'community' || id === 'mine') {
     const { page, sort } = communityRoute();
     const sortLabel = sort === 'hot' ? ui(' · 热门', ' · Trending') : sort === 'top' ? ui(' · 净赞最多', ' · Top rated') : '';
@@ -355,9 +377,18 @@ function showError(title: string, text: string): void {
 }
 
 function navigate(path: string, replace = false, state: unknown = null): void {
+  if (path === '/privacy' && !replace) {
+    if (location.pathname === path) return;
+    state = { openedPrivacyInApp: true };
+  }
   history[replace ? 'replaceState' : 'pushState'](state, '', path);
   route();
 }
+
+$('#close-privacy').onclick = () => {
+  if (history.state?.openedPrivacyInApp) history.back();
+  else navigate('/', true);
+};
 
 $('#resume-local').onclick = () => {
   if (resumeAfterReload) {
@@ -425,6 +456,7 @@ function route(): void {
     documentRoute = location.pathname + location.search;
   }
   const path = location.pathname;
+  refreshPrivacySettings();
   pageVisit(path);
   document.title = ui('狂热运输3存档查看器', 'Transport Fever 3 Save Viewer');
   openRequest++;
@@ -444,6 +476,10 @@ function route(): void {
       showPage('community');
       loadBoard();
     }
+  }
+  else if (path === '/privacy') {
+    showPage('privacy');
+    document.title = ui('隐私与 Cookie', 'Privacy & cookies');
   }
   else if (path === '/mine') renderMine();
   else if (path === '/local') {

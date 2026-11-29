@@ -1255,3 +1255,213 @@ test('async publishing stops before sending if the browser cannot save credentia
     assert.equal(posts, 0);
   } finally { await context.close(); }
 });
+
+test('AdSense community preview stays local and a blocked placement allows opening and sharing a save', { skip: skipReason }, async t => {
+  const { createNodeServer } = await import('../server/node-adapter.js');
+  const preview = createNodeServer({ dataDir: join(dir, 'ad-preview'), adsenseMode: 'preview' });
+  await new Promise(resolve => preview.listen(0, '127.0.0.1', resolve));
+  t.after(() => preview.close());
+  const titles = ['Alpine Valley', 'Harbour Line', 'East Junction', 'Lake District', 'West Coast', 'Summit Railway'];
+  const maps = titles.map((title, index) => ({
+    id: 'Preview00' + index, title, author: 'Demo', createdAt: Date.UTC(2026, 9, 1),
+    stats: { widthKm: 16, heightKm: 12, cities: 5, industries: 12 },
+    up: 0, down: 0, score: 0, myVote: 0,
+  }));
+  for (const mode of ['off', 'preview', 'blocked']) {
+    const origin = mode === 'off' ? base : 'http://127.0.0.1:' + preview.address().port;
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      const external = [], adRequests = [];
+      await context.route('**/*', async route => {
+        const url = new URL(route.request().url());
+        if (url.protocol === 'blob:' || url.protocol === 'data:') return route.continue();
+        if (url.origin !== origin) {
+          external.push(url.origin);
+          return route.abort();
+        }
+        if (url.pathname.includes('/adsense-preview-')) {
+          adRequests.push(url.pathname);
+          if (mode === 'blocked') return route.abort('blockedbyclient');
+        }
+        if (url.pathname === '/api/maps' && route.request().method() === 'GET') {
+          return route.fulfill({ json: { maps, total: maps.length } });
+        }
+        if (/^\/api\/maps\/Preview\d+\/thumb$/.test(url.pathname)) {
+          return route.fulfill({ path: 'public/home-terrain.webp', contentType: 'image/webp' });
+        }
+        return route.continue();
+      });
+      await page.goto(origin);
+      await page.click('.top a[href="/community"]');
+      await page.waitForSelector('#board .card');
+      if (mode === 'preview') {
+        for (const lang of ['zh-CN', 'en']) {
+          if (lang === 'en') await page.selectOption('#site-language', lang);
+          const ad = page.getByRole('complementary', { name: lang === 'en' ? 'Advertisements' : '广告', exact: true });
+          await ad.waitFor();
+          assert.equal(await page.locator('#board > :nth-child(5)').getAttribute('class'), 'community-ad');
+          for (const width of [1280, 390]) {
+            await page.setViewportSize({ width, height: width === 390 ? 844 : 800 });
+            await ad.evaluate(el => el.scrollIntoView({ block: 'center' }));
+            const bounds = await ad.boundingBox();
+            assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width);
+            if (process.env.AD_PREVIEW_SCREENSHOTS) {
+              await page.screenshot({ path: join(process.env.AD_PREVIEW_SCREENSHOTS, lang + '-' + width + '.png') });
+            }
+          }
+        }
+      } else {
+        if (mode === 'blocked') await page.waitForLoadState('networkidle');
+        assert.equal(await page.locator('.community-ad').count(), 0);
+      }
+      assert.equal(adRequests.length > 0, mode !== 'off');
+      await page.setInputFiles('#file', minimalValidSave('community-test.sav'));
+      await page.waitForSelector('#publish:not([hidden])');
+      assert.equal(new URL(page.url()).pathname, '/local');
+      assert.equal(await page.locator('.community-ad').count(), 0);
+      await page.click('#publish summary');
+      await page.fill('#publish-form [name=title]', 'Community preview test');
+      await page.uncheck('#publish-form [name=listed]');
+      await page.click('#publish-form button[type=submit]');
+      await page.waitForSelector('#share-url');
+      const share = await page.inputValue('#share-url');
+      await page.goto(share);
+      await page.waitForSelector('#viewer:not([hidden]) #map');
+      assert.equal(await page.locator('.community-ad').count(), 0);
+      assert.deepEqual(external, []);
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('optional statistics require permission and stop after withdrawal', { skip: skipReason }, async () => {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    const events = [];
+    await page.route('**/api/visit', route => {
+      events.push(route.request().postDataJSON());
+      return route.fulfill({ status: 204 });
+    });
+    await page.goto(base + '/community');
+    await page.waitForSelector('#stats-prompt');
+    await page.click('#stats-prompt [data-stats=deny]');
+    await page.goto(base + '/community', { waitUntil: 'networkidle' });
+    assert.equal(await page.locator('#stats-prompt').isVisible(), false);
+    assert.equal(events.length, 0);
+    assert.equal((await context.cookies()).some(cookie => cookie.name === 'tf3v'), false);
+    await page.click('.site-footer a[href="/privacy"]');
+    await page.click('#privacy [data-stats=allow]');
+    await page.click('.top a[href="/community"]');
+    await page.waitForLoadState('networkidle');
+    assert.ok(events.some(event => event.type === 'community_open'));
+    await page.click('.site-footer a[href="/privacy"]');
+    await page.click('#privacy [data-stats=deny]');
+    assert.equal(await page.evaluate(() => localStorage.getItem('tf3.daily-visit')), null);
+    await page.click('#close-privacy');
+    await page.waitForURL(base + '/community');
+    await page.goto(base + '/privacy');
+    await page.click('#close-privacy');
+    await page.waitForURL(base + '/');
+    const count = events.length;
+    await page.goto(base + '/community', { waitUntil: 'networkidle' });
+    assert.equal(events.length, count);
+    const html = await (await context.request.get(base.replace('127.0.0.1', 'localhost') + '/privacy')).text();
+    assert.match(html, /<section id="privacy" class="page scroll-page">/);
+    assert.match(html, /Optional usage statistics/);
+  } finally {
+    await context.close();
+  }
+});
+
+test('rapid first votes on two cards reuse one voter and toggle in click order', { skip: skipReason }, async () => {
+  const db = new DatabaseSync(join(dir, 'app.db'));
+  const context = await browser.newContext();
+  const ids = ['FirstVoteA', 'FirstVoteB'];
+  const hold = Promise.withResolvers();
+  try {
+    for (const id of ids) db.prepare('INSERT INTO maps (id,title,owner_hash,created_at,bytes,stats) VALUES (?,?,?, ?,0,?)').run(id,id,'',Date.now(),'{}');
+    const page = await context.newPage();
+    const first = Promise.withResolvers();
+    const requests = [];
+    await page.route('**/api/maps/*/vote', async route => {
+      requests.push(route.request().postDataJSON().value);
+      if (requests.length === 1) {
+        first.resolve();
+        await hold.promise;
+      }
+      await route.continue();
+    });
+    await page.goto(base + '/community');
+    const up = id => page.locator('#board article').filter({ has: page.getByRole('heading', { name: id }) }).locator('.vote.up');
+    await up(ids[0]).click();
+    await first.promise;
+    await up(ids[1]).click();
+    await up(ids[0]).click();
+    const toggleBack = page.waitForResponse(r => r.url().endsWith('/' + ids[0] + '/vote') && r.request().postDataJSON().value === 0);
+    hold.resolve();
+    await toggleBack;
+    await up(ids[0]).filter({ hasText: '▲ 0' }).waitFor();
+    assert.deepEqual(requests, [1, 1, 0]);
+    assert.deepEqual(await Promise.all(ids.map(id => up(id).textContent())), ['▲ 0', '▲ 1']);
+    const cookie = (await context.cookies()).find(c => c.name === 'tf3v');
+    for (const [i, id] of ids.entries()) {
+      const response = await context.request.get(base + '/api/maps/' + id);
+      const map = await response.json();
+      assert.deepEqual([map.up, map.myVote], [i, i]);
+    }
+    await up(ids[1]).click();
+    await up(ids[1]).filter({ hasText: '▲ 0' }).waitFor();
+    assert.equal(db.prepare('SELECT count(*) AS n FROM votes WHERE map_id IN (?,?)').get(...ids).n, 0);
+    assert.ok(cookie?.value);
+    assert.equal((await context.cookies()).find(c => c.name === 'tf3v')?.value, cookie.value);
+  } finally {
+    hold.resolve();
+    await context.close();
+    db.prepare('DELETE FROM maps WHERE id IN (?,?)').run(...ids);
+    db.close();
+  }
+});
+
+for (const lang of ['en', 'zh-CN']) for (const mobile of [false, true]) {
+  test('undecided statistics prompt leaves map controls usable: ' + lang + (mobile ? ' touch' : ' desktop'), { skip: skipReason }, async () => {
+    const context = await browser.newContext({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+      isMobile: mobile, hasTouch: mobile, reducedMotion: 'reduce',
+    });
+    try {
+      const page = await context.newPage();
+      const origin = lang === 'en' ? base.replace('127.0.0.1', 'localhost') : base;
+      await page.goto(origin);
+      await page.setInputFiles('#file', minimalValidSave('controls.sav'));
+      await page.waitForSelector('#publish:not([hidden])');
+      await page.waitForSelector('#stats-prompt');
+      const press = async selector => {
+        const locator = page.locator(selector);
+        const { x, y, width, height } = await locator.boundingBox();
+        const point = { x: x + width / 2, y: y + height / 2 };
+        assert.ok(await locator.evaluate((el, p) => el.contains(document.elementFromPoint(p.x, p.y)), point), selector);
+        if (mobile) await page.touchscreen.tap(point.x, point.y);
+        else await page.mouse.click(point.x, point.y);
+      };
+      await press('#places');
+      await page.keyboard.press('Escape');
+      await press('#layer-menu summary');
+      assert.equal(await page.locator('#layer-menu').evaluate(el => el.open), true);
+      await press('#layer-menu summary');
+      for (const id of ['rotate', 'north', 'fit']) await press('#' + id);
+      await press('#stats-prompt a');
+      await page.waitForURL(origin + '/privacy');
+      await page.goto(origin);
+      for (const choice of ['deny', 'allow']) {
+        await press('#stats-prompt [data-stats=' + choice + ']');
+        assert.equal((await context.cookies()).find(c => c.name === 'tf3_stats')?.value, choice);
+        await context.clearCookies();
+        await page.reload();
+        await page.waitForSelector('#stats-prompt');
+      }
+    } finally { await context.close(); }
+  });
+}

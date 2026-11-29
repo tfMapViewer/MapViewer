@@ -8,7 +8,20 @@ interface VisitEventFields {
 let memoryToken = '';
 let lastPath = '', countedMap = '';
 
+export function statisticsChoice(): string | undefined {
+  return document.cookie.match(/(?:^|;\s*)tf3_stats=(allow|deny)(?:;|$)/)?.[1];
+}
+
+export function setStatisticsChoice(allow: boolean): void {
+  document.cookie = `tf3_stats=${allow ? 'allow' : 'deny'}; Path=/; Max-Age=15552000; SameSite=Lax`;
+  if (!allow) {
+    memoryToken = '';
+    try { localStorage.removeItem('tf3.daily-visit'); } catch {}
+  }
+}
+
 function sendEvent(type: VisitEventType, fields?: VisitEventFields): void {
+  if (statisticsChoice() !== 'allow') return;
   const day = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
   try {
     const stored = localStorage.getItem('tf3.daily-visit');
