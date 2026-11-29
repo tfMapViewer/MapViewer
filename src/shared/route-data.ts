@@ -97,7 +97,7 @@ function isValidHistory(hist: unknown): hist is RouteHistoryLeg {
   );
 }
 
-export function validateRouteDocument(doc: unknown): doc is RouteDocument {
+function validRouteHeader(doc: unknown): doc is RouteDocument {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false;
   const d = doc as RouteDocument;
   if (d.schemaVersion !== 1 || !Array.isArray(d.lines)) return false;
@@ -106,37 +106,49 @@ export function validateRouteDocument(doc: unknown): doc is RouteDocument {
   if (d.version !== undefined && !Number.isInteger(d.version)) return false;
   if (d.warnings !== undefined && (!Array.isArray(d.warnings) || !d.warnings.every(w => typeof w === 'string'))) return false;
 
+  return true;
+}
+
+function validRouteLine(line: RouteLine): boolean {
+  if (!line || typeof line !== 'object' || Array.isArray(line)) return false;
+  if (
+    !Number.isSafeInteger(line.id) || line.id < 0
+    || typeof line.name !== 'string'
+    || typeof line.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(line.color)
+    || !Number.isInteger(line.modes) || line.modes < 0 || line.modes > 0xffffffff
+    || !Array.isArray(line.stops) || !Array.isArray(line.legs)
+  ) return false;
+  return true;
+}
+
+function validRouteLeg(leg: RouteLeg, line: RouteLine): boolean {
+  if (!leg || typeof leg !== 'object' || Array.isArray(leg)) return false;
+  if (
+    !Number.isInteger(leg.from) || leg.from < 0 || leg.from >= line.stops.length
+    || !Number.isInteger(leg.to) || leg.to < 0 || leg.to >= line.stops.length
+  ) return false;
+  if (leg.observed !== undefined) {
+    if (!isValidObserved(leg.observed)) return false;
+  }
+  if (leg.estimate !== undefined) {
+    if (!isValidEstimate(leg.estimate)) return false;
+  }
+  if (leg.history !== undefined) {
+    if (!isValidHistory(leg.history)) return false;
+  }
+  return true;
+}
+
+export function validateRouteDocument(doc: unknown): doc is RouteDocument {
+  if (!validRouteHeader(doc)) return false;
   const ids = new Set<number>();
   let totalCoords = 0;
-  for (const line of d.lines) {
-    if (!line || typeof line !== 'object' || Array.isArray(line)) return false;
-    if (
-      !Number.isSafeInteger(line.id) || line.id < 0 || ids.has(line.id)
-      || typeof line.name !== 'string'
-      || typeof line.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(line.color)
-      || !Number.isInteger(line.modes) || line.modes < 0 || line.modes > 0xffffffff
-      || !Array.isArray(line.stops) || !Array.isArray(line.legs)
-    ) return false;
+  for (const line of doc.lines) {
+    if (!validRouteLine(line) || ids.has(line.id) || !line.stops.every(isValidStop)) return false;
     ids.add(line.id);
-    if (!line.stops.every(isValidStop)) return false;
     for (const leg of line.legs) {
-      if (!leg || typeof leg !== 'object' || Array.isArray(leg)) return false;
-      if (
-        !Number.isInteger(leg.from) || leg.from < 0 || leg.from >= line.stops.length
-        || !Number.isInteger(leg.to) || leg.to < 0 || leg.to >= line.stops.length
-      ) return false;
-      if (leg.observed !== undefined) {
-        if (!isValidObserved(leg.observed)) return false;
-        totalCoords += leg.observed.xy.length;
-      }
-      if (leg.estimate !== undefined) {
-        if (!isValidEstimate(leg.estimate)) return false;
-        totalCoords += leg.estimate.xy.length;
-      }
-      if (leg.history !== undefined) {
-        if (!isValidHistory(leg.history)) return false;
-        totalCoords += leg.history.xy.length;
-      }
+      if (!validRouteLeg(leg, line)) return false;
+      totalCoords += (leg.observed?.xy.length ?? 0) + (leg.estimate?.xy.length ?? 0) + (leg.history?.xy.length ?? 0);
       if (totalCoords > MAX_TOTAL_COORDS) return false;
     }
   }
@@ -156,23 +168,33 @@ function encodePolyline(xy: number[]): PackedPolyline {
   });
 }
 
-function decodePolyline(raw: unknown): number[] {
-  if (!Array.isArray(raw)) throw new PayloadError('地图线路数据损坏');
-  if (raw[0] === null) {
-    const pts = raw.slice(1);
-    if (!isPolyline(pts)) throw new PayloadError('地图线路数据损坏');
-    return pts;
-  }
-  if (raw.length < 4 || raw.length % 2 !== 0) throw new PayloadError('地图线路数据损坏');
+function readPolyline(raw: unknown, emit?: (coord: number) => void): number {
+  if (!Array.isArray(raw)) return badRoute();
+  const literal = raw[0] === null;
+  const offset = Number(literal), length = raw.length - offset;
+  if (length < 4 || length % 2 !== 0) return badRoute();
   const xy = [0, 0], delta = [0, 0];
-  return raw.map((dd, i) => {
-    if (!Number.isSafeInteger(dd)) throw new PayloadError('地图线路数据损坏');
-    const axis = i & 1;
-    delta[axis] += dd;
-    xy[axis] += delta[axis];
-    if (!Number.isSafeInteger(xy[axis])) throw new PayloadError('地图线路数据损坏');
-    return xy[axis] / 10;
-  });
+  for (let i = 0; i < length; i++) {
+    let coord = raw[i + offset];
+    if (literal) {
+      if (!Number.isFinite(coord)) return badRoute();
+    } else {
+      if (!Number.isSafeInteger(coord)) return badRoute();
+      const axis = i & 1;
+      delta[axis] += coord;
+      xy[axis] += delta[axis];
+      if (!Number.isSafeInteger(xy[axis])) return badRoute();
+      coord = xy[axis] / 10;
+    }
+    emit?.(coord);
+  }
+  return length;
+}
+
+function decodePolyline(raw: unknown): number[] {
+  const xy: number[] = [];
+  readPolyline(raw, coord => xy.push(coord));
+  return xy;
 }
 
 export interface PackedRouteDocument {
@@ -282,72 +304,78 @@ export function packRouteDocument(doc: RouteDocument): PackedRouteDocument {
   };
 }
 
+const badRoute = (): never => { throw new PayloadError('地图线路数据损坏'); };
+
+function unpackRouteLine(
+  row: PackedRouteDocument['lines'][number],
+  stopAt: (index: number) => RouteStop,
+  polyAt: (index: number) => number[],
+): RouteLine {
+  if (!Array.isArray(row) || row.length !== 6) badRoute();
+  const [id, name, color, modes, stopRefs, rawLegs] = row;
+  if (!Array.isArray(stopRefs) || !Array.isArray(rawLegs)) badRoute();
+  const stops = stopRefs.map(stopAt);
+  const legs: RouteLeg[] = rawLegs.map(rl => {
+    if (!rl || typeof rl !== 'object' || Array.isArray(rl)) badRoute();
+    const leg: RouteLeg = { from: rl.f, to: rl.t };
+    if (rl.o !== undefined) {
+      if (!rl.o || typeof rl.o !== 'object' || Array.isArray(rl.o)) badRoute();
+      leg.observed = {
+        extent: rl.o.e,
+        xy: polyAt(rl.o.p),
+        ...(rl.o.k !== undefined && { keys: rl.o.k }),
+        ...(rl.o.j !== undefined && { interpolatedBeforeEdge: rl.o.j }),
+      };
+    }
+    if (rl.e !== undefined) {
+      if (!rl.e || typeof rl.e !== 'object' || Array.isArray(rl.e)) badRoute();
+      leg.estimate = {
+        xy: polyAt(rl.e.p),
+        ...(rl.e.pr !== undefined && { profile: rl.e.pr }),
+        ...(rl.e.m !== undefined && { method: rl.e.m }),
+        ...(rl.e.k !== undefined && { keys: rl.e.k }),
+        ...(rl.e.gates !== undefined && { gates: rl.e.gates }),
+        ...(rl.e.turnRadiusMeters !== undefined && { turnRadiusMeters: rl.e.turnRadiusMeters }),
+        ...(rl.e.radiusSource !== undefined && { radiusSource: rl.e.radiusSource }),
+        ...(rl.e.departureMeters !== undefined && { departureMeters: rl.e.departureMeters }),
+        ...(rl.e.departureSource !== undefined && { departureSource: rl.e.departureSource }),
+        ...(rl.e.exactAnchors !== undefined && { exactAnchors: rl.e.exactAnchors }),
+        ...(rl.e.g !== undefined && { anchorGapMeters: rl.e.g }),
+      };
+    }
+    if (rl.h !== undefined) {
+      if (!rl.h || typeof rl.h !== 'object' || Array.isArray(rl.h)) badRoute();
+      leg.history = {
+        xy: polyAt(rl.h.p),
+        method: rl.h.m,
+        date: rl.h.d,
+        sourceHash: rl.h.s,
+      };
+    }
+    return leg;
+  });
+  return { id, name, color, modes, stops, legs };
+}
+
 export function unpackRouteDocument(raw: unknown): RouteDocument {
-  const fail = (): never => { throw new PayloadError('地图线路数据损坏'); };
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) badRoute();
   const p = raw as PackedRouteDocument;
-  if (p.v !== 1 || !Array.isArray(p.stops) || !Array.isArray(p.polys) || !Array.isArray(p.lines)) fail();
+  if (p.v !== 1 || !Array.isArray(p.stops) || !Array.isArray(p.polys) || !Array.isArray(p.lines)) badRoute();
 
   const decodedPolys = p.polys.map(decodePolyline);
   let totalCoords = 0;
   const polyAt = (idx: unknown): number[] => {
-    if (!Number.isSafeInteger(idx) || (idx as number) < 0 || (idx as number) >= decodedPolys.length) fail();
+    if (!Number.isSafeInteger(idx) || (idx as number) < 0 || (idx as number) >= decodedPolys.length) badRoute();
     const xy = decodedPolys[idx as number];
     totalCoords += xy.length;
-    if (totalCoords > MAX_TOTAL_COORDS) fail();
+    if (totalCoords > MAX_TOTAL_COORDS) badRoute();
     return xy;
   };
 
-  const lines: RouteLine[] = p.lines.map(row => {
-    if (!Array.isArray(row) || row.length !== 6) fail();
-    const [id, name, color, modes, stopRefs, rawLegs] = row;
-    if (!Array.isArray(stopRefs) || !Array.isArray(rawLegs)) fail();
-    const stops = stopRefs.map(ref => {
-      if (!Number.isSafeInteger(ref) || ref < 0 || ref >= p.stops.length) fail();
-      return p.stops[ref];
-    });
-    const legs: RouteLeg[] = rawLegs.map(rl => {
-      if (!rl || typeof rl !== 'object' || Array.isArray(rl)) fail();
-      const leg: RouteLeg = { from: rl.f, to: rl.t };
-      if (rl.o !== undefined) {
-        if (!rl.o || typeof rl.o !== 'object' || Array.isArray(rl.o)) fail();
-        leg.observed = {
-          extent: rl.o.e,
-          xy: polyAt(rl.o.p),
-          ...(rl.o.k !== undefined && { keys: rl.o.k }),
-          ...(rl.o.j !== undefined && { interpolatedBeforeEdge: rl.o.j }),
-        };
-      }
-      if (rl.e !== undefined) {
-        if (!rl.e || typeof rl.e !== 'object' || Array.isArray(rl.e)) fail();
-        leg.estimate = {
-          xy: polyAt(rl.e.p),
-          ...(rl.e.pr !== undefined && { profile: rl.e.pr }),
-          ...(rl.e.m !== undefined && { method: rl.e.m }),
-          ...(rl.e.k !== undefined && { keys: rl.e.k }),
-          ...(rl.e.gates !== undefined && { gates: rl.e.gates }),
-          ...(rl.e.turnRadiusMeters !== undefined && { turnRadiusMeters: rl.e.turnRadiusMeters }),
-          ...(rl.e.radiusSource !== undefined && { radiusSource: rl.e.radiusSource }),
-          ...(rl.e.departureMeters !== undefined && { departureMeters: rl.e.departureMeters }),
-          ...(rl.e.departureSource !== undefined && { departureSource: rl.e.departureSource }),
-          ...(rl.e.exactAnchors !== undefined && { exactAnchors: rl.e.exactAnchors }),
-          ...(rl.e.g !== undefined && { anchorGapMeters: rl.e.g }),
-        };
-      }
-      if (rl.h !== undefined) {
-        if (!rl.h || typeof rl.h !== 'object' || Array.isArray(rl.h)) fail();
-        leg.history = {
-          xy: polyAt(rl.h.p),
-          method: rl.h.m,
-          date: rl.h.d,
-          sourceHash: rl.h.s,
-        };
-      }
-      return leg;
-    });
-    return { id, name, color, modes, stops, legs };
-  });
-
+  const lines = p.lines.map(row => unpackRouteLine(row, ref => {
+    if (!Number.isSafeInteger(ref) || ref < 0 || ref >= p.stops.length) badRoute();
+    return p.stops[ref];
+  }, polyAt));
   const doc: RouteDocument = {
     schemaVersion: 1,
     ...(p.hash !== undefined && { hash: p.hash }),
@@ -356,6 +384,55 @@ export function unpackRouteDocument(raw: unknown): RouteDocument {
     ...(p.warnings !== undefined && { warnings: p.warnings }),
     lines,
   };
-  if (!validateRouteDocument(doc)) fail();
+  if (!validateRouteDocument(doc)) badRoute();
   return doc;
+}
+
+
+// Only polyline lengths and reference counts survive each input record.
+export function packedRouteValidator() {
+  const ids = new Set<number>(), pendingPolys = new Map<number, number>();
+  const lengths: number[] = [];
+  const stubStop = { id: 0, name: '' }, stubPolyline = [0, 0, 0, 0];
+  let stopCount = 0, maxStop = -1, totalCoords = 0, storedCoords = 0;
+  const addCoords = (length: number) => {
+    totalCoords += length;
+    if (totalCoords > MAX_TOTAL_COORDS) badRoute();
+  };
+  return {
+    stop(stop: unknown) {
+      if (!isValidStop(stop)) badRoute();
+      stopCount++;
+    },
+    polyline(raw: unknown) {
+      const index = lengths.length, length = readPolyline(raw);
+      storedCoords += length;
+      if (storedCoords > MAX_TOTAL_COORDS) badRoute();
+      const refs = pendingPolys.get(index);
+      if (refs !== undefined) {
+        addCoords(refs * length);
+        pendingPolys.delete(index);
+      }
+      lengths.push(length);
+    },
+    line(row: PackedRouteDocument['lines'][number]) {
+      const line = unpackRouteLine(row, ref => {
+        if (!Number.isSafeInteger(ref) || ref < 0) badRoute();
+        maxStop = Math.max(maxStop, ref);
+        return stubStop;
+      }, ref => {
+        if (!Number.isSafeInteger(ref) || ref < 0) badRoute();
+        if (ref < lengths.length) addCoords(lengths[ref]);
+        else pendingPolys.set(ref, (pendingPolys.get(ref) ?? 0) + 1);
+        return stubPolyline;
+      });
+      if (!validRouteLine(line) || ids.has(line.id) || !line.legs.every(leg => validRouteLeg(leg, line))) badRoute();
+      ids.add(line.id);
+    },
+    finish(header: Omit<PackedRouteDocument, 'stops' | 'polys' | 'lines'>) {
+      if (header.v !== 1 || !validRouteHeader({ ...header, schemaVersion: 1, lines: [] }) ||
+          maxStop >= stopCount || pendingPolys.size) badRoute();
+      return ids.size;
+    },
+  };
 }

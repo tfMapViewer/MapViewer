@@ -1,5 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -1087,5 +1088,170 @@ test('switching language preserves viewer layers, filters, open panel, uploaded 
       });
       assert.deepEqual(recipientCam, [-22.5, 19.5, 0.55, 60]);
     } finally { await recipientContext.close(); }
+  } finally { await context.close(); }
+});
+
+async function enableAsyncPublication(context) {
+  await context.route(base + '/', async route => {
+    const response = await route.fetch();
+    const html = (await response.text()).replace('</head>', '<meta name="tf3-async-publish" content="1"></head>');
+    await route.fulfill({ response, body: html });
+  });
+}
+
+test('an accepted publication resumes from My maps after closing the page', { skip: skipReason }, async () => {
+  const context = await browser.newContext();
+  await enableAsyncPublication(context);
+  let map, job, token, release = false;
+  await context.route('**/api/maps', async route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    token = route.request().headers()['x-tf3-publish-token'];
+    assert.match(token, /^[0-9a-f]{48}$/);
+    // The Node test server writes a real map; only the async response envelope is simulated.
+    const result = await route.fetch();
+    assert.equal(result.status(), 201);
+    map = await result.json();
+    job = createHash('sha256').update(token).digest('hex');
+    await route.fulfill({ status: 202, json: { id: job } });
+  });
+  await context.route('**/api/publish/*', async route => {
+    assert.ok(route.request().url().endsWith('/' + job));
+    assert.equal(route.request().headers().authorization, 'Bearer ' + token);
+    await route.fulfill({ json: release ? { state: 'published', map } : { state: 'running' } });
+  });
+  try {
+    const page = await context.newPage();
+    await page.goto(base + '/');
+    await page.setInputFiles('#file', minimalValidSave('async-test.sav'));
+    await page.waitForSelector('#publish:not([hidden])');
+    await page.click('#publish summary');
+    await page.fill('#publish-form [name=title]', '异步发布地图');
+    await page.click('#publish-form button[type=submit]');
+    await page.waitForFunction(() => document.querySelector('#publish-note').textContent === '正在校验地图…');
+    assert.equal(await page.evaluate(id => !!localStorage.getItem('tf3.publish.' + id), job), true);
+    await page.close();
+
+    const restored = await context.newPage();
+    await restored.goto(base + '/mine');
+    await restored.getByText('正在校验地图…').waitFor();
+    release = true;
+    await restored.locator(`#mine-list a[href="/m/${map.id}"]`).first().waitFor();
+    assert.equal(await restored.evaluate(id => localStorage.getItem('tf3.publish.' + id), job), null);
+    const entries = await restored.evaluate(() => JSON.parse(localStorage.getItem('tf3.myMaps')));
+    assert.deepEqual(entries.filter(entry => entry.id === map.id).map(entry => entry.ownerToken), [map.ownerToken]);
+  } finally {
+    await context.close();
+  }
+});
+
+for (const recovery of ['direct', 'mine', 'retransmit']) {
+  const accepted = recovery !== 'retransmit';
+  const title = {
+    direct: 'clicking Publish after losing an accepted response recovers the original map',
+    mine: 'returning from My maps after recovery opens the original share without publishing twice',
+    retransmit: 'an interrupted upload checks visibility changes and retransmits unchanged bytes',
+  }[recovery];
+  test(title, { skip: skipReason }, async () => {
+    const context = await browser.newContext();
+    await enableAsyncPublication(context);
+    let posts = 0, polls = 0, job, token, map, initialBody;
+    await context.route('**/api/maps', async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      posts++;
+      const sentToken = route.request().headers()['x-tf3-publish-token'];
+      const sentBody = route.request().postDataBuffer();
+      if (posts === 1) {
+        token = sentToken;
+        initialBody = sentBody;
+        assert.match(token, /^[0-9a-f]{48}$/);
+        job = createHash('sha256').update(token).digest('hex');
+        if (!accepted) return route.abort('failed');
+      } else {
+        assert.equal(accepted, false);
+        assert.equal(posts, 2);
+        assert.equal(sentToken, token);
+        assert.deepEqual(sentBody, initialBody);
+      }
+      const response = await route.fetch();
+      assert.equal(response.status(), 201);
+      map = await response.json();
+      if (accepted) await route.abort('failed');
+      else await route.fulfill({ status: 202, json: { id: job } });
+    });
+    await context.route('**/api/publish/*', async route => {
+      polls++;
+      assert.ok(route.request().url().endsWith('/' + job));
+      assert.equal(route.request().headers().authorization, 'Bearer ' + token);
+      if (!map) await route.fulfill({ status: 404, json: { error: 'Unknown job' } });
+      else await route.fulfill({ json: { state: 'published', map } });
+    });
+    try {
+      const page = await context.newPage();
+      await page.goto(base + '/');
+      await page.setInputFiles('#file', minimalValidSave('interrupted-publish.sav'));
+      await page.waitForSelector('#publish:not([hidden])');
+      await page.click('#publish summary');
+      await page.fill('#publish-form [name=title]', '单次发布');
+      await page.click('#publish-form button[type=submit]');
+      await page.locator('#publish-note').getByText('连接中断', { exact: false }).waitFor();
+      if (recovery === 'mine') {
+        await page.getByRole('link', { name: '我的发布' }).click();
+        await page.locator(`#mine-list a[href="/m/${map.id}"]`).first().waitFor();
+        await page.locator('#resume-local').click();
+      }
+      if (!accepted) {
+        const listing = page.locator('#publish-form [name=listed]');
+        await listing.uncheck();
+        await page.click('#publish-form button[type=submit]');
+        await page.locator('#publish-note').getByText('上次上传结果还未确认', { exact: false }).waitFor();
+        assert.equal(posts, 1);
+        await listing.check();
+      }
+      if (recovery !== 'mine') await page.click('#publish-form button[type=submit]');
+      await page.waitForURL('**/m/*');
+      assert.equal(new URL(page.url()).pathname, '/m/' + map.id);
+      assert.equal(posts, accepted ? 1 : 2);
+      assert.equal(polls, accepted ? 1 : 3);
+      assert.equal(await page.evaluate(id => localStorage.getItem('tf3.publish.' + id), job), null);
+      assert.equal(await page.evaluate(id => JSON.parse(localStorage.getItem('tf3.myMaps')).find(m => m.id === id).ownerToken, map.id), map.ownerToken);
+      if (recovery === 'mine') {
+        await page.getByRole('link', { name: '我的发布' }).click();
+        await page.waitForURL('**/mine');
+        assert.equal(await page.locator('#resume-local').isHidden(), true);
+        let dialogs = 0;
+        page.on('dialog', async dialog => { dialogs++; await dialog.dismiss(); });
+        await page.setInputFiles('#file', minimalValidSave('next-after-recovery.sav'));
+        await page.waitForSelector('#publish:not([hidden])');
+        assert.equal(dialogs, 0);
+      }
+    } finally { await context.close(); }
+  });
+}
+
+test('async publishing stops before sending if the browser cannot save credentials', { skip: skipReason }, async () => {
+  const context = await browser.newContext();
+  await enableAsyncPublication(context);
+  let posts = 0;
+  await context.route('**/api/maps', async route => {
+    if (route.request().method() === 'POST') posts++;
+    await route.continue();
+  });
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key, value) {
+        if (key.startsWith('tf3.publish.')) throw new DOMException('Storage full', 'QuotaExceededError');
+        return setItem.call(this, key, value);
+      };
+    });
+    await page.goto(base + '/');
+    await page.setInputFiles('#file', minimalValidSave('storage-publish.sav'));
+    await page.waitForSelector('#publish:not([hidden])');
+    await page.click('#publish summary');
+    await page.fill('#publish-form [name=title]', '凭据保护');
+    await page.click('#publish-form button[type=submit]');
+    await page.locator('#publish-note').getByText('无法保存发布凭据', { exact: false }).waitFor();
+    assert.equal(posts, 0);
   } finally { await context.close(); }
 });

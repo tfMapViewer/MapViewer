@@ -9,7 +9,7 @@ await build({
   build: {
     outDir: 'dist/cloudflare',
     lib: { entry: 'deploy/cloudflare/worker.js', formats: ['es'], fileName: () => 'worker.mjs' },
-    rolldownOptions: { external: id => id.startsWith('node:') },
+    rolldownOptions: { external: id => id.startsWith('node:') || id.startsWith('cloudflare:') },
     target: 'es2022',
     minify: true,
   },

@@ -1,5 +1,6 @@
 import { ui } from '../viewer/site-language.ts';
 import { pageVisit } from './traffic.ts';
+import { forgetPublication, pendingPublications, publicationLabel, publicationStatus } from './publication.ts';
 import {
   $,
   $$,
@@ -260,12 +261,45 @@ $$<HTMLButtonElement>('.tabs button').forEach(b => {
   b.onclick = () => navigate(communityPath(1, b.dataset.sort || 'new'));
 });
 
+let mineRender = 0;
+let mineRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+
 async function renderMine(): Promise<void> {
+  clearTimeout(mineRefreshTimer);
+  const render = ++mineRender;
   showPage('mine');
-  const list = mine.all(), box = $('#mine-list');
+  const box = $('#mine-list'), jobs = pendingPublications();
   const ticket = viewing;
-  $('#mine-empty').hidden = list.length > 0;
-  $('#mine-status').hidden = !list.length;
+  let stillPending = false;
+  $('#mine-empty').hidden = mine.all().length > 0 || jobs.length > 0;
+  $('#mine-status').hidden = !mine.all().length && !jobs.length;
+  const pendingCards = await Promise.all(jobs.map(async job => {
+    let label: string;
+    let dismiss = false;
+    try {
+      const state = await publicationStatus(job);
+      if (state.state === 'published') return null;
+      label = state.state === 'failed' ? state.error : publicationLabel(state.state);
+      dismiss = state.state === 'failed';
+    } catch (e) {
+      const missing = (e as ApiError)?.status === 404;
+      const unconfirmed = (job.unconfirmedUntil || 0) > Date.now();
+      dismiss = missing && !unconfirmed;
+      label = dismiss ? ui('发布任务已过期或上传未完成。', 'The publication expired or the upload did not finish.')
+        : missing ? ui('正在确认是否已上传…', 'Checking whether the upload finished…')
+        : ui('暂时无法获取进度。', 'Could not check progress.');
+    }
+    stillPending ||= !dismiss;
+    const button = dismiss ? h('button', { type: 'button' }, ui('移除', 'Dismiss')) : null;
+    if (button) button.onclick = () => {
+      forgetPublication(job.id);
+      if (ticket === viewing && render === mineRender) renderMine();
+    };
+    return h('article', { class: 'card' }, h('div', { class: 'body' },
+      h('h3', {}, job.title), h('div', { class: 'muted' }, label), button));
+  }));
+  if (ticket !== viewing || render !== mineRender) return;
+  const list = mine.all();
   const cards = await Promise.all(list.map(async entry => {
     try {
       const m = await api<PublicMapRecord>('/api/maps/' + entry.id);
@@ -280,9 +314,10 @@ async function renderMine(): Promise<void> {
       return h('article', { class: 'card' }, h('div', { class: 'body' }, h('h3', {}, entry.title), h('div', { class: 'muted' }, e instanceof Error ? e.message : ui('加载失败', 'Could not load'))));
     }
   }));
-  if (ticket !== viewing) return;
+  if (ticket !== viewing || render !== mineRender) return;
   $('#mine-status').hidden = true;
-  box.replaceChildren(...cards.filter((c): c is HTMLElement => c !== null));
+  box.replaceChildren(...pendingCards.filter(c => c !== null), ...cards.filter(c => c !== null));
+  if (stillPending) mineRefreshTimer = setTimeout(() => { if (ticket === viewing && render === mineRender) renderMine(); }, 3000);
   $('#mine-empty').hidden = box.children.length > 0;
 }
 

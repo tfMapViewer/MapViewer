@@ -86,6 +86,7 @@ export interface MineEntry {
   title: string;
   ownerToken: string;
   createdAt: number;
+  previewId?: string;
 }
 
 // ---- "my maps": owner tokens are kept only in this browser

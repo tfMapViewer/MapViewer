@@ -8,10 +8,14 @@ import { cp, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
-import { encodeMap, decodeMap } from '../dist/node/shared/mapdata.js';
+import { encodeMap, decodeMap, summarize } from '../dist/node/shared/mapdata.js';
+import { unpackMapBytes } from '../dist/node/shared/map-compression.js';
+import { LaneWriter } from '../dist/node/shared/network-facts.js';
+import { packShoreTile } from '../dist/node/shared/shore4.js';
+import { validatePublicationStream } from '../server/app.js';
 import { createNodeBlobs, createNodeServer } from '../server/node-adapter.js';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -116,6 +120,11 @@ function defineContractSuite(name, createRuntime) {
       });
       assert.equal(badGzip.status, 400);
       assert.equal((await badGzip.json()).error, 'Map data could not be decompressed or is corrupt.');
+
+      const nestedGzip = await makePublishRequest(rt.base, fakeMap(), { title: 'Nested data' }, {
+        rawPayload: gzipSync(await encodeMap(fakeMap())),
+      });
+      assert.equal(nestedGzip.status, 400);
 
       const badVersion = await makePublishRequest(rt.base, fakeMap(1, { version: 590 }), { sourceName: 'old.sav' }, {
         headers: { cookie: 'tf3_lang=zh-CN' },
@@ -899,7 +908,8 @@ describe('Cloudflare workerd partial failures, cron GC, preview noindex & ads.tx
         async fetch(request, env) {
           const url = new URL(request.url);
           if (url.pathname === '/__test__/scheduled') {
-            await worker.scheduled({}, env);
+            const failedQueue = { getByName() { throw new Error('simulated queue wake failure'); } };
+            await worker.scheduled({}, { ...env, PUBLISH_QUEUE: failedQueue });
             return Response.json({ ok: true });
           }
           const fault = request.headers.get('x-test-fault');
@@ -1115,4 +1125,286 @@ describe('Cloudflare workerd partial failures, cron GC, preview noindex & ads.tx
       await rm(scratch, { recursive: true, force: true });
     }
   });
+});
+
+test('streamed validation matches v1–v4 stats across chunk boundaries and rejects incomplete payloads', async () => {
+  const map = fakeMap();
+  const coast = packShoreTile(0, new Float32Array(65 * 65).map((_, i) => i % 65), 32.5);
+  const depths = new Uint16Array(map.terrain.pixels.length).map((_, i) => 100 + i);
+  const limit = 42 * 1048576;
+  const read = (payload, cap = limit) => {
+    const body = buildPublishBody({ title: '海岸' }, WEBP_1X1, payload);
+    let offset = 0;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (offset === body.length) controller.close();
+        else {
+          controller.enqueue(body.subarray(offset, offset + 3));
+          offset = Math.min(body.length, offset + 3);
+        }
+      },
+    });
+    return validatePublicationStream(stream, body.length, cap);
+  };
+  for (const terrain of [
+    map.terrain,
+    { ...map.terrain, shore4: coast },
+    { ...map.terrain, shore4: coast, depthDm: depths },
+  ]) {
+    const packed = await encodeMap({ ...map, terrain });
+    const raw = gunzipSync(packed);
+    const old = gzipSync(unpackMapBytes(raw));
+    const expected = summarize(await decodeMap(packed));
+    for (const payload of [packed, old]) {
+      const result = await read(payload, raw.length);
+      assert.deepEqual(result.stats, expected);
+      assert.equal(result.payloadLength, payload.length);
+      assert.deepEqual(Buffer.from(result.thumb), WEBP_1X1);
+    }
+    await assert.rejects(read(packed, raw.length - 1), { status: 413 });
+  }
+
+  const packed = await encodeMap({ ...map, terrain: { ...map.terrain, shore4: coast, depthDm: depths } });
+  const badChecksum = Buffer.from(packed);
+  badChecksum[badChecksum.length - 8] ^= 1;
+  for (const invalid of [packed.subarray(0, -1), badChecksum, gzipSync(packed)]) {
+    await assert.rejects(read(invalid), { status: 400 });
+  }
+  const raw = gunzipSync(packed);
+  const shoreAt = raw.length - coast.length;
+  raw.writeUInt16LE(1, shoreAt); // A 32 × 32 raster has just one tile (ID 0).
+  await assert.rejects(read(gzipSync(raw)), { status: 400, message: '地图岸线数据损坏' });
+});
+
+test('metadata can stream out-of-order routes and lane references without expanding the whole map', async () => {
+  const lane = new LaneWriter();
+  lane.write({
+    entity: 2, index: 0, from: 0, to: 1, modes: 384, len: 10, limit: 1, curve: 0,
+    opposite: -1, kind: 0, forwardOnly: false, shape: [0, 0, 10, 0],
+  });
+  const source = fakeMap();
+  source.cities[0].name = '海拉尔 "河"';
+  const raw = gunzipSync(await encodeMap(source));
+  const oldLength = raw.readUInt32LE(8);
+  const meta = JSON.parse(raw.subarray(12, 12 + oldLength));
+  const tail = raw.subarray(12 + Math.ceil(oldLength / 4) * 4);
+  const stop = { id: 1, name: '出发站', station: 0, terminal: 0 };
+  const routeDoc = {
+    lines: [[1, '线路', '#123456', 384, [0], [{ f: 0, t: 0, o: {e: 'full', p: 0} }]]],
+    polys: [[0, 0, 100, 0]], stops: [stop], v: 1,
+  };
+  const routingFacts = {
+    journeys: [[1, 0, false, [131073]]], strips: [[0, 0, 0, [131073]]],
+    labels: [], groups: [], terminals: [], positions: [], streets: [], signals: [],
+    lines: [{id: 1, name: '线路', color: '#123456', modes: 384, stops: [stop]}],
+    v: 1, lanes: lane.finish(),
+  };
+  function compress(metadata) {
+    const bytes = Buffer.from(metadata);
+    const header = Buffer.alloc(12 + Math.ceil(bytes.length / 4) * 4);
+    raw.copy(header, 0, 0, 12);
+    header.writeUInt32LE(bytes.length, 8);
+    bytes.copy(header, 12);
+    return gzipSync(Buffer.concat([header, tail]));
+  }
+  const validate = payload => {
+    const body = buildPublishBody({}, null, payload);
+    return validatePublicationStream(new Blob([body]).stream(), body.length, 42 * 1048576);
+  };
+  const escapeLanes = (name, initial) => name + '\\u' + initial.charCodeAt(0).toString(16).padStart(4, '0');
+  const packet = JSON.stringify({ routeDoc, routingFacts, ...meta }).replace(/("lanes":")([A-Za-z0-9+/])/, (_, key, ch) => escapeLanes(key, ch));
+  const payload = compress(packet);
+  assert.deepEqual((await validate(payload)).stats, summarize(await decodeMap(payload, { verifyNetwork: true })));
+  for (const bad of [
+    packet.replace('[131073]', '[131074]'),
+    packet.replace('"p":0', '"p":1'),
+    packet.replace('"format":1', '"format":1,"format":1'),
+    packet.replace('"edgeCount":4', '"edgeCount":04'),
+    packet.slice(0, -1),
+  ]) {
+    assert.notEqual(bad, packet);
+    await assert.rejects(validate(compress(bad)), { status: 400 });
+  }
+});
+
+test('async Cloudflare publication is private, retryable and exactly-once', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'tf3-publication-receipts-'));
+  const mf = new Miniflare(toMiniflareOpts({
+    modulesRoot: scratch,
+    modules: [
+      {
+        type: 'ESModule', path: join(scratch, 'harness.mjs'), contents: `
+          import worker, { PublicationQueue } from './worker.mjs';
+          export default worker;
+          export class TestPublicationQueue extends PublicationQueue {
+            savedPlan(id) {
+              const row = this.sql.exec('SELECT plan FROM jobs WHERE id=?', id).one();
+              return JSON.parse(row.plan);
+            }
+          }`,
+      },
+      { type: 'ESModule', path: join(scratch, 'worker.mjs'), contents: await readFile(builtWorker, 'utf8') },
+    ],
+    compatibilityDate: '2026-11-28',
+    compatibilityFlags: ['nodejs_compat'],
+    d1Databases: { DB: 'tf3-async-d1' },
+    r2Buckets: { MAPS: 'tf3-async-r2' },
+    durableObjects: { PUBLISH_QUEUE: { className: 'TestPublicationQueue', useSQLite: true } },
+    bindings: { DEFAULT_LANGUAGE: 'en' },
+  }));
+  try {
+    const base = (await mf.ready).origin;
+    const d1 = await mf.getD1Database('DB');
+    const bucket = await mf.getR2Bucket('MAPS');
+    await initD1(d1);
+    await d1.prepare(`CREATE TRIGGER reject_publish_receipt BEFORE INSERT ON publish_receipts
+      BEGIN SELECT RAISE(ABORT, 'temporary receipt failure'); END`).run();
+    const submit = (token, body) => fetch(base + '/api/maps', {
+      method: 'POST', body,
+      headers: { 'Content-Type': 'application/octet-stream', 'X-TF3-Publish-Token': token },
+    });
+    const poll = (id, token) => fetch(base + '/api/publish/' + id, { headers: { Authorization: 'Bearer ' + token } });
+    const until = async predicate => {
+      const deadline = Date.now() + 10000;
+      for (;;) {
+        const found = await predicate();
+        if (found) return found;
+        assert.ok(Date.now() < deadline, 'timed out waiting for the Alarm');
+        await new Promise(resolve => setTimeout(resolve, 70));
+      }
+    };
+    const payload = await encodeMap(fakeMap(3));
+    const title = 'Deferred map';
+    const body = buildPublishBody({ title, author: 'Tester', listed: true }, WEBP_1X1, payload);
+    const token = '12'.repeat(24);
+    const response = await submit(token, body);
+    assert.equal(response.status, 202, await response.clone().text());
+    const { id } = await response.json();
+    assert.equal(id, sha256(token));
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal((await poll(id, 'ab'.repeat(24))).status, 404);
+    assert.equal((await fetch(base + '/api/publish/' + id)).status, 404);
+    await until(async () => (await bucket.list({ prefix: 'maps/' })).objects.length === 2);
+    assert.equal((await d1.prepare('SELECT count(*) AS n FROM maps').first()).n, 0);
+    assert.equal((await d1.prepare('SELECT count(*) AS n FROM publish_receipts').first()).n, 0);
+    await d1.prepare('DROP TRIGGER reject_publish_receipt').run();
+
+    const { map } = await until(async () => {
+      const status = await (await poll(id, token)).json();
+      assert.notEqual(status.state, 'failed');
+      return status.state === 'published' ? status : null;
+    });
+    assert.equal(map.title, title);
+    assert.ok(map.ownerToken);
+    assert.equal(map.stats.rail, 3);
+    assert.deepEqual(Buffer.from(await (await fetch(base + '/api/maps/' + map.id + '/data')).arrayBuffer()), Buffer.from(payload));
+    assert.deepEqual(Buffer.from(await (await fetch(base + '/api/maps/' + map.id + '/thumb')).arrayBuffer()), WEBP_1X1);
+    await until(async () => !(await bucket.head('pending-publications/' + id)));
+    assert.equal((await submit(token, body)).status, 202);
+    assert.equal((await (await poll(id, token)).json()).map.id, map.id);
+    assert.equal((await d1.prepare('SELECT count(*) AS n FROM maps').first()).n, 1);
+    assert.equal((await d1.prepare('SELECT count(*) AS n FROM publish_receipts').first()).n, 1);
+    assert.equal((await fetch(base + '/api/maps/' + map.id, {
+      method: 'DELETE', headers: { Authorization: 'Bearer ' + map.ownerToken },
+    })).status, 200);
+    assert.equal((await submit(token, body)).status, 202);
+    assert.equal((await fetch(base + '/api/maps/' + map.id)).status, 404);
+
+    const receipt = await d1.prepare('SELECT map_id FROM publish_receipts WHERE job_id = ?').bind(id).first();
+    assert.equal(receipt.map_id, map.id);
+
+    // The DO result has expired, but D1 still has the committed map association.
+    const expiredToken = '9a'.repeat(24), expiredId = sha256(expiredToken);
+    await d1.prepare('INSERT INTO publish_receipts (job_id, created_at, map_id) VALUES (?, ?, ?)')
+      .bind(expiredId, Date.now() - 9 * 86400000, map.id).run();
+    assert.deepEqual(await (await poll(expiredId, expiredToken)).json(), {
+      state: 'failed', status: 410, error: 'This publication has expired.',
+    });
+    assert.equal((await submit(expiredToken, body)).status, 410);
+    assert.equal(await bucket.head('pending-publications/' + expiredId), null);
+    assert.equal((await bucket.list({ prefix: 'maps/' })).objects.length, 0);
+
+    // A different map in the committed receipt must never acknowledge a saved local plan.
+    const conflictToken = 'bc'.repeat(24), conflictId = sha256(conflictToken);
+    await d1.prepare(`CREATE TRIGGER reject_publish_receipt BEFORE INSERT ON publish_receipts
+      WHEN NEW.map_id != '${map.id}'
+      BEGIN SELECT RAISE(ABORT, 'temporary receipt failure'); END`).run();
+    assert.equal((await submit(conflictToken, body)).status, 202);
+    await until(async () => (await bucket.list({ prefix: 'maps/' })).objects.length === 2);
+    await d1.prepare('INSERT INTO publish_receipts (job_id, created_at, map_id) VALUES (?, ?, ?)')
+      .bind(conflictId, Date.now(), map.id).run();
+    const conflict = await until(async () => {
+      const result = await (await poll(conflictId, conflictToken)).json();
+      return result.state === 'failed' ? result : null;
+    });
+    assert.equal(conflict.status, 410);
+    assert.equal((await bucket.list({ prefix: 'maps/' })).objects.length, 0);
+    await d1.prepare('DROP TRIGGER reject_publish_receipt').run();
+
+    // A pre-migration commit has a map row and a legacy receipt, but
+    // the DO was interrupted before it recorded the successful result.
+    const legacyToken = 'ab'.repeat(24), legacyId = sha256(legacyToken);
+    await d1.prepare(`CREATE TRIGGER reject_publish_receipt BEFORE INSERT ON publish_receipts
+      WHEN NEW.map_id IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'temporary receipt failure'); END`).run();
+    assert.equal((await submit(legacyToken, body)).status, 202);
+    await until(async () => (await bucket.list({ prefix: 'maps/' })).objects.length === 2);
+    const queue = await mf.getDurableObjectNamespace('PUBLISH_QUEUE');
+    const saved = await queue.getByName('map-publications').savedPlan(legacyId);
+    assert.ok(saved?.item?.owner_hash);
+    const item = saved.item;
+    await d1.batch([
+      d1.prepare(`INSERT INTO maps (id, title, author, source_name, owner_hash, listed, created_at, bytes, stats)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(item.id, item.title, item.author, item.source_name, item.owner_hash, item.listed, item.created_at, item.bytes, item.stats),
+      d1.prepare('INSERT INTO publish_receipts (job_id, created_at) VALUES (?, ?)').bind(legacyId, Date.now()),
+    ]);
+    const migrated = await until(async () => {
+      const result = await (await poll(legacyId, legacyToken)).json();
+      assert.notEqual(result.state, 'failed');
+      return result.state === 'published' ? result.map : null;
+    });
+    assert.equal(migrated.id, item.id);
+    assert.equal(migrated.ownerToken, saved.token);
+    assert.equal((await d1.prepare('SELECT map_id FROM publish_receipts WHERE job_id=?').bind(legacyId).first()).map_id, item.id);
+    assert.equal((await fetch(base + '/api/maps/' + item.id + '/data')).status, 200);
+    assert.equal((await fetch(base + '/api/maps/' + item.id + '/thumb')).status, 200);
+    assert.equal((await fetch(base + '/api/maps/' + item.id, {
+      method: 'DELETE', headers: { Authorization: 'Bearer ' + saved.token },
+    })).status, 200);
+    await d1.prepare('DROP TRIGGER reject_publish_receipt').run();
+
+    const badCrcToken = '56'.repeat(24);
+    const badCrc = Buffer.from(payload);
+    badCrc[badCrc.length - 8] ^= 1;
+    assert.equal((await submit(badCrcToken, buildPublishBody({ title: 'Corrupt' }, null, badCrc))).status, 202);
+    const corrupt = await until(async () => {
+      const result = await (await poll(sha256(badCrcToken), badCrcToken)).json();
+      return result.state === 'failed' ? result : null;
+    });
+    assert.equal(corrupt.status, 400);
+
+    const oversizedUpload = await submit('78'.repeat(24), Buffer.alloc(16 * 1048576 + 1));
+    assert.equal(oversizedUpload.status, 413);
+
+    const invalidToken = '34'.repeat(24);
+    const w = 8192, h = 12289;
+    const overLimit = await encodeMap(fakeMap(0, { terrain: { pixels: new Uint8Array(w * h), w, h, left: 0, top: 0 } }));
+    const invalid = await submit(invalidToken, buildPublishBody({ title: 'Oversized' }, null, overLimit));
+    assert.equal(invalid.status, 202);
+    const failure = await until(async () => {
+      const result = await (await poll(sha256(invalidToken), invalidToken)).json();
+      return result.state === 'failed' ? result : null;
+    });
+    assert.equal(failure.status, 413);
+    assert.match(failure.error, /96 MiB/);
+    assert.equal((await d1.prepare('SELECT count(*) AS n FROM maps').first()).n, 0);
+    const nextToken = 'de'.repeat(24);
+    assert.equal((await submit(nextToken, body)).status, 202);
+    await until(async () => (await (await poll(sha256(nextToken), nextToken)).json()).state === 'published');
+    assert.equal((await d1.prepare('SELECT count(*) AS n FROM maps').first()).n, 1);
+  } finally {
+    await mf.dispose();
+    await rm(scratch, { recursive: true, force: true });
+  }
 });

@@ -3,6 +3,8 @@
 // Static Assets for bundles/artwork/HTML shells, and scheduled() for deferred R2 cleanup.
 import { createApp, sha256Hex } from '../../server/app.js';
 import { normalizeSort, SQL } from '../../server/sql.js';
+import { createAsyncPublisher, mapInsertStatement, PublicationQueue } from './publication.js';
+export { PublicationQueue };
 
 const mapKey = id => 'maps/' + id + '.tf3map';
 const thumbKey = id => 'maps/' + id + '.webp';
@@ -22,17 +24,7 @@ export function createD1Store(db) {
       return (await db.prepare(SQL.GET_MAP_DISCOVERY).bind(id).first()) ?? null;
     },
     async insertMap(item) {
-      await db.prepare(SQL.INSERT_MAP).bind(
-        item.id,
-        item.title,
-        item.author,
-        item.source_name,
-        item.owner_hash,
-        item.listed,
-        item.created_at,
-        item.bytes,
-        item.stats,
-      ).run();
+      await mapInsertStatement(db, item).run();
     },
     async updateMap(id, patch, voter = '') {
       const [updated, vote] = await db.batch([
@@ -185,6 +177,7 @@ export function createWorkerApp(env, overrides = {}) {
     assets,
     maxUploadBytes: maxUploadMb * 1048576,
     maxInflatedBytes: maxInflatedMb * 1048576,
+    asyncPublisher: env.PUBLISH_QUEUE && createAsyncPublisher(env.MAPS, env.PUBLISH_QUEUE),
     publishPerHour: Number(env.PUBLISH_PER_HOUR || 20),
     votesPerHour: Number(env.VOTES_PER_HOUR || 300),
     adminToken: env.ADMIN_TOKEN || '',
@@ -197,17 +190,26 @@ export function createWorkerApp(env, overrides = {}) {
   });
 }
 
+async function cleanRemovedMaps(env) {
+  const blobs = createR2Blobs(env.MAPS);
+  const store = createD1Store(env.DB);
+  const pending = await env.DB.prepare('SELECT id FROM removed_maps LIMIT 25').all();
+  for (const { id } of pending.results) {
+    await blobs.delete(id, ['map', 'thumb']);
+    await store.clearRemovedMap(id);
+  }
+}
+
 export default {
   async fetch(request, env) {
     return createWorkerApp(env).fetch(request);
   },
   async scheduled(_controller, env) {
-    const blobs = createR2Blobs(env.MAPS);
-    const store = createD1Store(env.DB);
-    const pending = await env.DB.prepare('SELECT id FROM removed_maps LIMIT 25').all();
-    for (const { id } of pending.results) {
-      await blobs.delete(id, ['map', 'thumb']);
-      await store.clearRemovedMap(id);
+    const tasks = [['removed map cleanup', () => cleanRemovedMaps(env)]];
+    if (env.PUBLISH_QUEUE) tasks.push(['publication queue wake', () => env.PUBLISH_QUEUE.getByName('map-publications').wake()]);
+    const results = await Promise.allSettled(tasks.map(async ([, run]) => run()));
+    for (const [i, result] of results.entries()) {
+      if (result.status === 'rejected') console.error(tasks[i][0], result.reason);
     }
   },
 };

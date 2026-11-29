@@ -6,7 +6,6 @@ import { openedLocalSave, pageVisit, viewedMap } from '../client/traffic.ts';
 import {
   $,
   $$,
-  api,
   fmtBytes,
   fmtDate,
   h,
@@ -19,6 +18,9 @@ import {
   validTitle,
   voteButtons,
 } from '../client/api.ts';
+import {
+  awaitPublication, pendingPublicationFor, preparePublication, publicationLabel, PublicationPendingError, uploadPublication,
+} from '../client/publication.ts';
 import type { ApiError } from '../client/api.ts';
 import type { SaveInput, SaveLoadCallbacks, SaveLoadTask } from '../client/save-loader.ts';
 import { photoCover } from './map-cover.ts';
@@ -777,8 +779,25 @@ export function createViewerController(host: ViewerHost): ViewerController {
       : [];
   }
 
+  function openRecoveredPublication(previewId: string, mapId: string, camera = ''): void {
+    if (local?.id === previewId) {
+      activeLoad?.cancel();
+      activeLoad = null;
+      local = null;
+      clearCover();
+      if (pendingPublications === 0) window.removeEventListener('beforeunload', warnBeforeUnload);
+    }
+    try { sessionStorage.removeItem('tf3.view.' + previewId); } catch {}
+    host.navigate('/m/' + mapId + camera, true);
+  }
+
   function renderLocal(): void {
     const entry = history.state as LocalHistoryState | null;
+    const recovered = entry?.id && mine.all().find(map => map.previewId === entry.id);
+    if (recovered) {
+      openRecoveredPublication(entry.id, recovered.id);
+      return;
+    }
     if (!local || local.id !== entry?.id) {
       void restoreLocal(entry);
       return;
@@ -936,6 +955,11 @@ export function createViewerController(host: ViewerHost): ViewerController {
     e.preventDefault();
     const current = local, btn = publishButton;
     if (btn.disabled || current?.publishing || !current?.map || !readyCover || !validTitle(publishTitle)) return;
+    const existing = mine.all().find(map => map.previewId === current.id);
+    if (existing) {
+      openRecoveredPublication(current.id, existing.id, selectedCameraHash());
+      return;
+    }
     const thumb = readyCover;
     const sourceName = current.name, authorName = publishAuthor.value;
     const meta = new TextEncoder().encode(JSON.stringify({
@@ -946,24 +970,49 @@ export function createViewerController(host: ViewerHost): ViewerController {
     }));
     const note = (text: string) => { if (local === current) $('#publish-note').textContent = text; };
     let publishedOk = false;
+    let uploading = true;
     current.publishing = true;
     pendingPublications++;
     window.addEventListener('beforeunload', warnBeforeUnload);
     btn.disabled = coverSource.disabled = coverFileInput.disabled = true;
     try {
-      note(ui('正在打包地图数据…', 'Packing map data…'));
-      const payload = await encodeMap(current.map, { sourceName });
-      const head = new DataView(new ArrayBuffer(4));
-      const parts: BlobPart[] = [];
-      head.setUint32(0, meta.length, true); parts.push(new Uint8Array(head.buffer.slice(0)), meta);
-      const payloadCopy = new Uint8Array(payload.byteLength);
-      payloadCopy.set(payload);
-      head.setUint32(0, thumb.size, true); parts.push(new Uint8Array(head.buffer.slice(0)), thumb, payloadCopy);
-      const body = new Blob(parts);
-      note(ui(`正在上传 ${fmtBytes(body.size)}…`, `Uploading ${fmtBytes(body.size)}…`));
-      const m = await api<PublishedMapRecord>('/api/maps', { method: 'POST', body, headers: { 'Content-Type': 'application/octet-stream' } });
-      localStorage.setItem('tf3.author', authorName);
-      mine.add({ id: m.id, title: m.title, ownerToken: m.ownerToken, createdAt: m.createdAt });
+      const pending = pendingPublicationFor(current.id);
+      const onState = (state: 'queued' | 'running') => {
+        if (uploading) {
+          uploading = false;
+          pendingPublications--;
+          if (pendingPublications === 0 && (!local || local.saved)) window.removeEventListener('beforeunload', warnBeforeUnload);
+        }
+        note(publicationLabel(state));
+      };
+      let m = pending ? await awaitPublication(pending, onState, true) : null;
+      if (!m) {
+        note(ui('正在打包地图数据…', 'Packing map data…'));
+        const payload = await encodeMap(current.map, { sourceName });
+        const head = new DataView(new ArrayBuffer(4));
+        head.setUint32(0, meta.length, true);
+        const metaLength = head.buffer.slice(0);
+        head.setUint32(0, thumb.size, true);
+        const body = new Blob([metaLength, meta, head.buffer, thumb, Uint8Array.from(payload)]);
+        const job = await preparePublication(body, publishTitle.value.trim(), current.id, pending);
+        const size = body.size;
+        note(ui(`正在上传 ${fmtBytes(size)}…`, `Uploading ${fmtBytes(size)}…`));
+        const submitted = await uploadPublication(body, job, !!pending, bytes => {
+          if (bytes === null) note(ui('正在处理发布请求…', 'Processing publication…'));
+          else {
+            const percent = Math.min(100, Math.floor(bytes / size * 100));
+            note(ui(`正在上传 ${fmtBytes(size)} · ${percent}%`, `Uploading ${fmtBytes(size)} · ${percent}%`));
+          }
+        });
+        if ('token' in submitted) {
+          onState('queued');
+          m = await awaitPublication(submitted, onState);
+        } else {
+          m = submitted;
+        }
+      }
+      if (!m) throw new PublicationPendingError(ui('暂时无法获取进度。', 'Could not check progress.'));
+      try { localStorage.setItem('tf3.author', authorName); } catch {}
       current.published = m;
       current.snapshot = current.input = current.map = current.uploadCover = null;
       try { sessionStorage.removeItem('tf3.view.' + current.id); } catch {}
@@ -979,14 +1028,15 @@ export function createViewerController(host: ViewerHost): ViewerController {
       }
       publishedOk = true;
     } catch (err: unknown) {
-      note(ui('发布失败：', 'Could not publish: ') + (err instanceof Error ? payloadErrorText(err.message, englishSite) : ui('未知错误', 'Unknown error')));
+      note(err instanceof PublicationPendingError ? err.message :
+        ui('发布失败：', 'Could not publish: ') + (err instanceof Error ? payloadErrorText(err.message, englishSite) : ui('未知错误', 'Unknown error')));
       if (pendingLanguage) {
         pendingLanguage = null;
         toast(ui('发布失败，已取消切换语言。', 'Publish failed. Language switch was canceled.'));
       }
     } finally {
       current.publishing = false;
-      pendingPublications--;
+      if (uploading) pendingPublications--;
       coverSource.disabled = coverFileInput.disabled = !!local?.publishing;
       btn.disabled = !readyCover || !!local?.publishing;
       if (pendingPublications === 0) {

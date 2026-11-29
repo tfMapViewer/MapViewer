@@ -1,9 +1,11 @@
+import { SHORE_TILE_HEADER } from './shore4.ts';
+
 // The v4 envelope preserves the original JSON and section lengths. meta.format
 // identifies the terrain layout: heights, optional shoreline, optional depths.
 export const PAYLOAD_FORMAT = 4;
 export class PayloadError extends Error {}
 
-const TILE_HEADER = 4 + Math.ceil(65 * 65 / 8);
+
 function corrupt(): never { throw new PayloadError('地图数据损坏'); }
 
 // Difference from the plane through the three preceding neighbours. Typed
@@ -16,9 +18,9 @@ function prediction(samples: Uint8Array, i: number, x: number, width: number): n
 
 function shoreline(input: Uint8Array, output: Uint8Array, at: number, inverse: boolean): void {
   while (at < input.length) {
-    if (at + TILE_HEADER > input.length) corrupt();
+    if (at + SHORE_TILE_HEADER > input.length) corrupt();
     const count = input[at + 2] | input[at + 3] << 8;
-    at += TILE_HEADER;
+    at += SHORE_TILE_HEADER;
     if (!count || count > 4096 || at + count * 6 > input.length) corrupt();
     let previous = -1;
     for (let j = 0; j < count; j++) {
@@ -54,24 +56,32 @@ interface EnvelopeMeta {
   terrain?: { w?: number; h?: number; shore4Bytes?: number };
 }
 
-function transform(input: Uint8Array, inverse: boolean): Uint8Array {
-  if (input.length < 12) corrupt();
-  const header = new DataView(input.buffer, input.byteOffset, input.byteLength);
+export function readMapHeader(bytes: Uint8Array) {
+  if (bytes.length < 12) corrupt();
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (header.getUint32(0, true) !== 0x4d334654) corrupt();
-  const version = header.getUint32(4, true);
+  return { version: header.getUint32(4, true), length: header.getUint32(8, true) };
+}
+
+export function mapLayout(meta: EnvelopeMeta, version: number, inverse: boolean) {
   const legacy = inverse && version >= 1 && version <= 3;
   if (inverse && !legacy && version !== PAYLOAD_FORMAT) throw new PayloadError('查看器暂不支持这张分享地图。');
-  const length = header.getUint32(8, true);
-  if (length > input.length - 12) corrupt();
-  let meta: EnvelopeMeta | null = null;
-  try { meta = JSON.parse(new TextDecoder().decode(input.subarray(12, 12 + length))) as EnvelopeMeta; } catch { corrupt(); }
   const layout = meta?.format, n = meta?.edgeCount, t = meta?.terrain;
   if (layout === undefined || ![1, 2, 3].includes(layout) || ((!inverse || legacy) && layout !== version)) corrupt();
   const shoreLength = layout >= 2 ? t?.shore4Bytes : 0;
   if (typeof n !== 'number' || typeof t?.w !== 'number' || typeof t?.h !== 'number' || typeof shoreLength !== 'number') corrupt();
   if (![n, t.w, t.h, shoreLength].every(v => Number.isSafeInteger(v) && v >= 0)) corrupt();
+  return { layout, n, w: t.w, h: t.h, shoreLength, legacy };
+}
+
+function transform(input: Uint8Array, inverse: boolean): Uint8Array {
+  const { version, length } = readMapHeader(input);
+  if (length > input.length - 12) corrupt();
+  let meta: EnvelopeMeta;
+  try { meta = JSON.parse(new TextDecoder().decode(input.subarray(12, 12 + length))) as EnvelopeMeta; } catch { corrupt(); }
+  const { layout, n, w, h, shoreLength, legacy } = mapLayout(meta, version, inverse);
   const start = 12 + 4 * Math.ceil(length / 4) + 4 * Math.ceil(n / 4) + 32 * n;
-  const end = start + t.w * t.h, shore = input.length - shoreLength;
+  const end = start + w * h, shore = input.length - shoreLength;
   if (end > shore || (layout < 3 && end !== shore) || (shore - end) % 2) corrupt();
 
   if (legacy) return input; // Already in the canonical section layout.
@@ -81,11 +91,11 @@ function transform(input: Uint8Array, inverse: boolean): Uint8Array {
   const original = input.subarray(start, end), filtered = out.subarray(start, end);
   const heights = inverse ? filtered : original;
   // Keep just the previous depth row. Land has zero depth in the predictor.
-  const row = layout === 3 && heights.length ? new Uint16Array(t.w) : null;
+  const row = layout === 3 && heights.length ? new Uint16Array(w) : null;
   const waterCount = (shore - end) / 2;
   let j = 0, x = 0, left = 0, upperLeft = 0;
   for (let i = 0; i < heights.length; i++) {
-    const pred = prediction(heights, i, x, t.w);
+    const pred = prediction(heights, i, x, w);
     filtered[i] = inverse ? original[i] + pred : original[i] - pred;
     const above = row ? row[x] : 0;
     let depth = 0;
@@ -108,7 +118,7 @@ function transform(input: Uint8Array, inverse: boolean): Uint8Array {
     if (row) row[x] = depth;
     upperLeft = above;
     left = depth;
-    if (++x === t.w) x = 0;
+    if (++x === w) x = 0;
   }
   if (j !== waterCount) corrupt();
   shoreline(input, out, shore, inverse);

@@ -44,7 +44,7 @@ type SerializedFacilityRow = [
   Record<number, PlotSurfaceId>?,
 ];
 
-interface SerializedMeta {
+export interface SerializedMeta {
   format: number;
   game: number;
   date: string | null;
@@ -74,9 +74,26 @@ interface SerializedMeta {
 export function summarize(map: MapData): MapSummary {
   let rail = 0, road = 0;
   for (const e of map.edges) if (e[0]) rail++; else road++;
-  const count = (re: RegExp) => map.fac.filter(f => re.test(localResourcePath(f.path))).length;
+  const facilities = { facilities: 0, industries: 0, railStations: 0, airports: 0 };
+  for (const { path } of map.fac) countFacility(facilities, path);
+  return summarizeMapFields(map, facilities, rail, road, map.routes?.lines.length);
+}
+
+type FacilityCounts = Pick<MapSummary, 'facilities' | 'industries' | 'railStations' | 'airports'>;
+
+export function countFacility(counts: FacilityCounts, path: string): void {
+  const resource = localResourcePath(path);
+  counts.facilities++;
+  if (industryType(path)) counts.industries++;
+  if (resource.startsWith('stations/rail/')) counts.railStations++;
+  if (resource.startsWith('stations/air/')) counts.airports++;
+}
+
+export function summarizeMapFields(
+  map: Pick<MapData, 'version' | 'date' | 'sourceSha256'> & { terrain: Pick<TerrainData, 'w' | 'h'>; cities: { length: number } },
+  facilities: FacilityCounts, rail: number, road: number, lineCount?: number,
+): MapSummary {
   const t = map.terrain;
-  const lineCount = map.routes?.lines.length;
   return {
     game: map.version,
     date: map.date || null,
@@ -84,10 +101,7 @@ export function summarize(map: MapData): MapSummary {
     widthKm: Math.round(t.w * 8 / 100) / 10,
     heightKm: Math.round(t.h * 8 / 100) / 10,
     cities: map.cities.length,
-    industries: map.fac.filter(f => industryType(f.path)).length,
-    facilities: map.fac.length,
-    railStations: count(/^stations\/rail\//),
-    airports: count(/^stations\/air\//),
+    ...facilities,
     rail,
     road,
     ...(lineCount ? { lines: lineCount } : {}),
@@ -195,6 +209,96 @@ export async function encodeMap(map: MapData, extra: EncodeMapExtra = {}): Promi
 
 const round = (v: number): number => Math.round(v * 10) / 10;
 
+export function parseMapMetadata(bytes: Uint8Array): SerializedMeta {
+  try { return JSON.parse(new TextDecoder().decode(bytes)) as SerializedMeta; }
+  catch { throw new PayloadError('地图数据损坏'); }
+}
+
+export function checkMapMetadataHeader(meta: SerializedMeta, verifyNetwork: boolean): void {
+  if (meta.routingFacts !== undefined) checkNetworkFacts(meta.routingFacts, verifyNetwork);
+  if (meta.routeCacheVersion !== undefined && (!Number.isSafeInteger(meta.routeCacheVersion) || meta.routeCacheVersion < 1)) throw new PayloadError('线路缓存版本无效');
+  if (meta.sourceSha256 !== undefined && (typeof meta.sourceSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.sourceSha256))) {
+    throw new PayloadError('存档校验信息无效，请重新选择原始存档。');
+  }
+}
+
+export function validTownBlock(row: unknown): boolean {
+  return Array.isArray(row) && row.length === 6 && row.every(Number.isFinite);
+}
+
+export function validCrossing(row: unknown): boolean {
+  return Array.isArray(row) && typeof row[0] === 'string' && Number.isFinite(row[1]) && Number.isFinite(row[2]);
+}
+
+export function checkTownBlocks(meta: SerializedMeta): TownBlock[] {
+  const townBlocks = meta.townBlocks ?? [];
+  if (!Array.isArray(townBlocks) || !townBlocks.every(validTownBlock)) {
+    throw new PayloadError('城市建筑数据损坏');
+  }
+  return townBlocks;
+}
+
+export function checkStructures(meta: SerializedMeta, edgeCount: number): [number, ...unknown[]][] {
+  const structures = meta.structures ?? [];
+  if (!Array.isArray(structures) || structures.length > edgeCount) throw new PayloadError('地图桥隧数据损坏');
+  const seen = new Set<number>();
+  for (const row of structures) checkStructure(row, edgeCount, seen);
+  return structures;
+}
+
+export function checkStructure(row: unknown, edgeCount: number, seen: Set<number>): void {
+  if (!Array.isArray(row)) throw new PayloadError('地图桥隧数据损坏');
+  const [index, id, from, to] = row;
+  if (!Number.isInteger(index) || index < 0 || index >= edgeCount || seen.has(index) || typeof id !== 'string' || !id) throw new PayloadError('地图桥隧数据损坏');
+  seen.add(index);
+  if (row.length === 2) return;
+  if (row.length !== 4 || !Number.isInteger(from) || !Number.isInteger(to)) throw new PayloadError('地图桥隧节点损坏');
+}
+
+export function checkRoadMetadata(meta: SerializedMeta, plainRoads: number) {
+  const roadNodes = meta.roadNodes;
+  if (roadNodes !== undefined && (!Array.isArray(roadNodes) ||
+      roadNodes.length !== 2 * plainRoads ||
+      !roadNodes.every(id => Number.isSafeInteger(id) && id > 0))) throw new PayloadError('道路节点数据损坏');
+  const crossings = meta.crossings ?? [];
+  if (!Array.isArray(crossings) || !crossings.every(validCrossing)) throw new PayloadError('地图道口数据损坏');
+  if (meta.packages != null && (!Array.isArray(meta.packages) || meta.packages.length > 4096 ||
+      !meta.packages.every(s => typeof s === 'string' && s.length <= 256))) throw new PayloadError('地图资源包信息损坏');
+  return { roadNodes, crossings };
+}
+
+export function checkFacilityRefs(meta: SerializedMeta) {
+  const refs = new Map<number, Pick<FacilityRecord, 'entityId' | 'baseResource'>>();
+  if (!Array.isArray(meta.facilityRefs ?? [])) throw new PayloadError('地图设施标识损坏');
+  for (const row of meta.facilityRefs ?? []) {
+    const [i, entityId, baseResource] = readFacilityRef(row);
+    if (i >= meta.fac.length || refs.has(i)) throw new PayloadError('地图设施标识损坏');
+    refs.set(i, { ...(entityId != null && { entityId }), ...(baseResource && { baseResource }) });
+  }
+  return refs;
+}
+
+export function readFacilityRef(row: unknown): NonNullable<SerializedMeta['facilityRefs']>[number] {
+  if (Array.isArray(row)) {
+    const [i, entityId, baseResource] = row;
+    if (Number.isInteger(i) && i >= 0 &&
+        (entityId === null || (Number.isSafeInteger(entityId) && entityId >= 0)) &&
+        (baseResource === undefined || baseResource === true)) return row as NonNullable<SerializedMeta['facilityRefs']>[number];
+  }
+  throw new PayloadError('地图设施标识损坏');
+}
+
+export function checkPlots(plots: unknown, surfaces: unknown): void {
+  if (plots != null && (!Array.isArray(plots) || !plots.every(ring => Array.isArray(ring) &&
+      ring.length >= 7 && ring.length % 2 === 1 && (ring[0] === 0 || ring[0] === 1) && ring.every(Number.isFinite))))
+    throw new PayloadError('地图地块数据损坏');
+  if (surfaces != null && (!plots || typeof surfaces !== 'object' || Array.isArray(surfaces) ||
+      !Object.entries(surfaces).every(([index, id]) => /^(0|[1-9]\d*)$/.test(index) &&
+        Number(index) < plots.length && typeof id === 'string' && isPlotSurfaceId(id)))) {
+    throw new PayloadError('地图地块数据损坏');
+  }
+}
+
 // Accept both legacy layouts and the v4 envelope, with or without outer gzip.
 export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCachedRoutes=true} = {}): Promise<DecodedMap> {
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
@@ -206,13 +310,8 @@ export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCac
   const format = dv.getUint32(4, true);
   const jl = dv.getUint32(8, true);
   if (12 + jl > bytes.length) throw new PayloadError('地图数据损坏');
-  let meta: SerializedMeta;
-  try { meta = JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + jl))) as SerializedMeta; } catch { throw new PayloadError('地图数据损坏'); }
-  if (meta.routingFacts !== undefined) checkNetworkFacts(meta.routingFacts, verifyNetwork);
-  if (meta.routeCacheVersion !== undefined && (!Number.isSafeInteger(meta.routeCacheVersion) || meta.routeCacheVersion < 1)) throw new PayloadError('线路缓存版本无效');
-  if (meta.sourceSha256 !== undefined && (typeof meta.sourceSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.sourceSha256))) {
-    throw new PayloadError('存档校验信息无效，请重新选择原始存档。');
-  }
+  const meta = parseMapMetadata(bytes.subarray(12, 12 + jl));
+  checkMapMetadataHeader(meta, verifyNetwork);
   const n = meta.edgeCount, t = meta.terrain;
   if (!Number.isInteger(n) || n < 0 || !t || !Number.isInteger(t.w) || !Number.isInteger(t.h)) throw new PayloadError('地图数据损坏');
   const o = 12 + ((jl + 3) & ~3), kindBytes = (n + 3) & ~3, terrainAt = o + kindBytes + n * 32;
@@ -237,10 +336,7 @@ export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCac
     terrain.shore4 = bytes.slice(coastAt);
     try { indexShoreTiles(terrain.shore4, terrain); } catch { throw new PayloadError('地图岸线数据损坏'); }
   }
-  const townBlocks = meta.townBlocks ?? [];
-  if (!Array.isArray(townBlocks) || !townBlocks.every(b => Array.isArray(b) && b.length === 6 && b.every(Number.isFinite))) {
-    throw new PayloadError('城市建筑数据损坏');
-  }
+  const townBlocks = checkTownBlocks(meta);
   const aligned = new Uint8Array(depthAt - o);
   aligned.set(bytes.subarray(o, depthAt));
   const kinds = new Uint8Array(aligned.buffer, 0, n), coords = new Int32Array(aligned.buffer, kindBytes, n * 8);
@@ -251,35 +347,13 @@ export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCac
     e.push(kinds[i] >> 1, (tIndex && tNames[tIndex[i]]) || '');
     edges[i] = e as NetworkEdge;
   }
-  const structures = meta.structures ?? [];
-  if (!Array.isArray(structures) || structures.length > edges.length) throw new PayloadError('地图桥隧数据损坏');
-  for (const row of structures) {
-    if (!Array.isArray(row)) throw new PayloadError('地图桥隧数据损坏');
+  for (const row of checkStructures(meta, n)) {
     const [index, id, from, to] = row;
-    if (!Number.isInteger(index) || !edges[index] || edges[index][11] || typeof id !== 'string' || !id) throw new PayloadError('地图桥隧数据损坏');
-    edges[index][11] = id;
-    if (row.length === 2) continue;
-    if (row.length !== 4 || !Number.isInteger(from) || !Number.isInteger(to)) throw new PayloadError('地图桥隧节点损坏');
-    (edges[index] as unknown[]).push(from, to);
+    edges[index][11] = id as string;
+    if (row.length === 4) (edges[index] as unknown[]).push(from, to);
   }
-  const roadNodes = meta.roadNodes;
-  if (roadNodes !== undefined && (!Array.isArray(roadNodes) ||
-      roadNodes.length !== 2 * edges.filter(e => !e[0] && !e[9]).length ||
-      !roadNodes.every(id => Number.isSafeInteger(id) && id > 0))) throw new PayloadError('道路节点数据损坏');
-  const crossings = meta.crossings ?? [];
-  if (!Array.isArray(crossings) || !crossings.every(c => Array.isArray(c) && typeof c[0] === 'string' && Number.isFinite(c[1]) && Number.isFinite(c[2]))) throw new PayloadError('地图道口数据损坏');
-  if (meta.packages != null && (!Array.isArray(meta.packages) || meta.packages.length > 4096 ||
-      !meta.packages.every(s => typeof s === 'string' && s.length <= 256))) throw new PayloadError('地图资源包信息损坏');
-  const refs = new Map<number, Pick<FacilityRecord, 'entityId' | 'baseResource'>>();
-  if (!Array.isArray(meta.facilityRefs ?? [])) throw new PayloadError('地图设施标识损坏');
-  for (const row of meta.facilityRefs ?? []) {
-    if (!Array.isArray(row)) throw new PayloadError('地图设施标识损坏');
-    const [i, entityId, baseResource] = row;
-    if (!Number.isInteger(i) || i < 0 || i >= meta.fac.length || refs.has(i) ||
-        (entityId !== null && !(Number.isSafeInteger(entityId) && entityId >= 0)) ||
-        (baseResource !== undefined && baseResource !== true)) throw new PayloadError('地图设施标识损坏');
-    refs.set(i, { ...(entityId != null && { entityId }), ...(baseResource && { baseResource }) });
-  }
+  const { roadNodes, crossings } = checkRoadMetadata(meta, meta.roadNodes === undefined ? 0 : edges.reduce((count, e) => count + Number(!e[0] && !e[9]), 0));
+  const refs = checkFacilityRefs(meta);
   const routes = loadCachedRoutes && meta.routeDoc !== undefined ? unpackRouteDocument(meta.routeDoc) : undefined;
   return {
     ...(meta.packages && { packages: meta.packages }),
@@ -302,14 +376,7 @@ export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCac
       return city;
     }),
     fac: meta.fac.map(([path, x, y, axes, slots, name, level, plots, surfaces], i): FacilityRecord => {
-      if (plots != null && (!Array.isArray(plots) || !plots.every(ring => Array.isArray(ring) &&
-          ring.length >= 7 && ring.length % 2 === 1 && (ring[0] === 0 || ring[0] === 1) && ring.every(Number.isFinite))))
-        throw new PayloadError('地图地块数据损坏');
-      if (surfaces != null && (!plots || typeof surfaces !== 'object' || Array.isArray(surfaces) ||
-          !Object.entries(surfaces).every(([index, id]) => /^(0|[1-9]\d*)$/.test(index) &&
-            Number(index) < plots.length && typeof id === 'string' && isPlotSurfaceId(id)))) {
-        throw new PayloadError('地图地块数据损坏');
-      }
+      checkPlots(plots, surfaces);
       return {
         ...refs.get(i),
         ...(plots && { plots }),

@@ -10,11 +10,14 @@ import { siteLanguageResolver } from '../dist/node/i18n/request-language.js';
 import { discovery, robots } from './discovery.js';
 import { englishError } from './messages.js';
 import { normalizeSort } from './sql.js';
+import { ByteStream } from './byte-stream.js';
+import { validateMapStream } from './validate-map-stream.js';
 import { trafficDay, trafficDigest, visitScopes } from './traffic.js';
 
 export const MAX_THUMB_BYTES = 600 * 1024;
 export const ID_RE = /^[A-Za-z0-9]{10}$/;
 const ID_CHARS = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const randomMapId = () => Array.from(randomBytes(10), b => ID_CHARS[b % ID_CHARS.length]).join('');
 const VOTER_RE = /^[A-Za-z0-9_-]{22,64}$/;
 
 export const SECURITY_HEADERS = Object.freeze({
@@ -55,7 +58,7 @@ export function etagMatches(ifNoneMatch, etag) {
   });
 }
 
-function safeEqualHex(a, b) {
+export function safeEqualHex(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length === 0 || a.length !== b.length) return false;
   return timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
@@ -102,7 +105,7 @@ function voterOf(request, url, trustProxy) {
   return { id, cookie };
 }
 
-function publicMap(row, myVote = row.my_vote ?? 0) {
+export function publicMap(row, myVote = row.my_vote ?? 0) {
   return {
     id: row.id,
     title: row.title,
@@ -149,6 +152,120 @@ function parseJsonObject(bytes, errorMessage = '请求格式错误') {
   throw new HttpError(400, errorMessage);
 }
 
+const incompleteUpload = () => new HttpError(400, '上传内容不完整');
+const incompleteThumb = () => new HttpError(400, '缩略图过大或不完整');
+const inflatedLimitError = limit => new HttpError(413, '解压后的地图超过 ' + Math.round(limit / 1048576) + ' MB 发布上限');
+const publishMetaLimit = 16384;
+
+function checkThumbnail(thumb) {
+  if (!thumb.length) return null;
+  const type = imageKind(thumb);
+  if (!type) throw new HttpError(400, '缩略图格式不支持');
+  return type;
+}
+
+function checkPublicationSource(game, sourceSha256) {
+  if (!SUPPORTED_VERSIONS.includes(game)) {
+    throw new HttpError(400, '查看器暂不支持这份存档，请选择其他存档。');
+  }
+  if (!sourceSha256) {
+    throw new HttpError(400, '请刷新页面并重新打开原始存档后再发布。');
+  }
+}
+
+function invalidMap(error) {
+  return new HttpError(400, error instanceof PayloadError ? error.message : '地图数据无法解压或已损坏');
+}
+
+export async function validatePublication(body, maxInflatedBytes, maxThumbBytes = MAX_THUMB_BYTES) {
+  if (body.length < 8) throw incompleteUpload();
+  const ml = body.readUInt32LE(0);
+  if (ml > publishMetaLimit || 8 + ml > body.length) throw incompleteUpload();
+  const publishMeta = parseJsonObject(body.subarray(4, 4 + ml), '发布信息格式错误');
+  const tl = body.readUInt32LE(4 + ml);
+  const payloadOffset = 8 + ml + tl;
+  if (tl > maxThumbBytes || payloadOffset > body.length) throw incompleteThumb();
+  const thumb = body.subarray(8 + ml, payloadOffset);
+  const thumbType = checkThumbnail(thumb);
+  const payload = body.subarray(payloadOffset);
+
+  let map;
+  try {
+    const raw = gunzipSync(payload, { maxOutputLength: maxInflatedBytes });
+    if (raw[0] === 0x1f && raw[1] === 0x8b) throw new Error('Unexpected nested gzip');
+    map = await decodeMap(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), { verifyNetwork: true });
+  } catch (err) {
+    if (err?.code === 'ERR_BUFFER_TOO_LARGE') throw inflatedLimitError(maxInflatedBytes);
+    throw invalidMap(err);
+  }
+  checkPublicationSource(map.version, map.sourceSha256);
+  const stats = summarize(map);
+  return { publishMeta, thumb, thumbType, payload, stats };
+}
+
+export async function validatePublicationStream(body, size, maxInflatedBytes) {
+  const input = new ByteStream(body, incompleteUpload, size);
+  const word = async () => {
+    const bytes = await input.read(4, incompleteUpload);
+    return new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
+  };
+  try {
+    const ml = await word();
+    if (ml > publishMetaLimit || 8 + ml > size) throw incompleteUpload();
+    const json = await input.read(ml, incompleteUpload);
+    const publishMeta = parseJsonObject(Buffer.from(json.buffer, json.byteOffset, json.byteLength), '发布信息格式错误');
+    const tl = await word();
+    if (tl > MAX_THUMB_BYTES || input.offset + tl > size) throw incompleteThumb();
+    // Copy the small cover so a view of it cannot pin the first R2 chunk.
+    const thumb = Uint8Array.from(await input.read(tl, incompleteThumb));
+    const thumbType = checkThumbnail(thumb);
+    const payloadOffset = input.offset;
+    const payloadLength = size - payloadOffset;
+
+    let readFailure;
+    // Bound the work/output from each compressed chunk before the decompressor
+    // produces it. The byte reader independently caps the total inflated size.
+    const compressed = input.remainder(8192, error => { readFailure = error; });
+    const inflated = compressed.pipeThrough(new DecompressionStream('gzip'));
+    const reader = new ByteStream(inflated, () => inflatedLimitError(maxInflatedBytes), maxInflatedBytes);
+    let stats;
+    try {
+      stats = await validateMapStream(reader);
+      if (input.offset !== size) throw incompleteUpload();
+    } catch (error) {
+      // Storage failures can be retried by the queue. Invalid packages cannot.
+      if (readFailure) throw readFailure;
+      if (error instanceof HttpError) throw error;
+      throw invalidMap(error);
+    } finally {
+      await reader.close();
+    }
+    checkPublicationSource(stats.game, stats.sourceSha256);
+    return { publishMeta, thumb, thumbType, payloadOffset, payloadLength, stats };
+  } finally {
+    await input.close();
+  }
+}
+
+export function publicationRecord(publishMeta, stats, bytes, id, token, createdAt, english) {
+  const title = cleanText(publishMeta.title, 60)
+    || cleanText(publishMeta.sourceName, 60).replace(/\.sav$/i, '')
+    || (english ? 'Untitled map' : '未命名地图');
+  return {
+    id,
+    title,
+    author: cleanText(publishMeta.author, 30),
+    source_name: cleanText(publishMeta.sourceName, 120),
+    owner_hash: sha256Hex(token),
+    listed: publishMeta.listed === false ? 0 : 1,
+    created_at: createdAt,
+    bytes,
+    stats: JSON.stringify(stats),
+    up: 0,
+    down: 0,
+  };
+}
+
 function hostMatcher(config) {
   if (!config || config.trim() === '*') return null;
   const allowed = new Set(config.toLowerCase().split(',').map(h => h.trim()).filter(Boolean));
@@ -172,7 +289,8 @@ export function createApp(options) {
     indexableHosts = '*',
     trustProxy = false,
     clientIp = request => request.headers.get('cf-connecting-ip') || '',
-    generateId = () => Array.from(randomBytes(10), b => ID_CHARS[b % ID_CHARS.length]).join(''),
+    generateId = randomMapId,
+    asyncPublisher,
     now = () => Date.now(),
   } = options;
 
@@ -205,55 +323,21 @@ export function createApp(options) {
     if (!(await rateLimit.allow('publish', clientIp(request, meta), publishPerHour))) {
       throw new HttpError(429, '发布太频繁，请稍后再试');
     }
+    const submission = request.headers.get('x-tf3-publish-token');
+    if (asyncPublisher && submission !== null) {
+      if (!/^[a-fA-F0-9]{48}$/.test(submission)) throw new HttpError(400, '请求格式错误');
+      const length = Number(request.headers.get('content-length'));
+      if (!Number.isSafeInteger(length) || length < 8 || !request.body) throw new HttpError(400, '上传内容不完整');
+      if (length > maxUploadBytes) throw new HttpError(413, '上传内容过大（上限 ' + Math.round(maxUploadBytes / 1048576) + ' MB）');
+      const id = sha256Hex(submission);
+      await asyncPublisher.submit(id, request.body, length, englishRequest(request));
+      return jsonResponse({ id }, 202);
+    }
     const body = await readLimitedBody(request, maxUploadBytes);
-    if (body.length < 8) throw new HttpError(400, '上传内容不完整');
-    const ml = body.readUInt32LE(0);
-    if (ml > 16384 || 8 + ml > body.length) throw new HttpError(400, '上传内容不完整');
-    const publishMeta = parseJsonObject(body.subarray(4, 4 + ml), '发布信息格式错误');
-    const tl = body.readUInt32LE(4 + ml);
-    const payloadOffset = 8 + ml + tl;
-    if (tl > maxThumbBytes || payloadOffset > body.length) throw new HttpError(400, '缩略图过大或不完整');
-    const thumb = body.subarray(8 + ml, payloadOffset);
-    const thumbType = tl ? imageKind(thumb) : null;
-    if (tl && !thumbType) throw new HttpError(400, '缩略图格式不支持');
-    const payload = body.subarray(payloadOffset);
-
-    let map;
-    try {
-      const raw = gunzipSync(payload, { maxOutputLength: maxInflatedBytes });
-      map = await decodeMap(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), { verifyNetwork: true });
-    } catch (err) {
-      if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
-        throw new HttpError(413, '解压后的地图超过 ' + Math.round(maxInflatedBytes / 1048576) + ' MB 发布上限');
-      }
-      throw new HttpError(400, err instanceof PayloadError ? err.message : '地图数据无法解压或已损坏');
-    }
-    if (!SUPPORTED_VERSIONS.includes(map.version)) {
-      throw new HttpError(400, '查看器暂不支持这份存档，请选择其他存档。');
-    }
-    if (!map.sourceSha256) {
-      throw new HttpError(400, '请刷新页面并重新打开原始存档后再发布。');
-    }
-
-    const stats = summarize(map);
-    const title = cleanText(publishMeta.title, 60)
-      || cleanText(publishMeta.sourceName, 60).replace(/\.sav$/i, '')
-      || (englishRequest(request) ? 'Untitled map' : '未命名地图');
+    const { publishMeta, payload, thumb, thumbType, stats } = await validatePublication(body, maxInflatedBytes, maxThumbBytes);
     const id = await allocateId();
     const token = randomBytes(24).toString('base64url');
-    const item = {
-      id,
-      title,
-      author: cleanText(publishMeta.author, 30),
-      source_name: cleanText(publishMeta.sourceName, 120),
-      owner_hash: sha256Hex(token),
-      listed: publishMeta.listed === false ? 0 : 1,
-      created_at: now(),
-      bytes: payload.length,
-      stats: JSON.stringify(stats),
-      up: 0,
-      down: 0,
-    };
+    const item = publicationRecord(publishMeta, stats, payload.length, id, token, now(), englishRequest(request));
 
     const staged = [];
     let insertAttempted = false;
@@ -350,6 +434,18 @@ export function createApp(options) {
 
   async function handleApi(request, url, meta) {
     if (url.pathname === '/api/visit') return handleVisit(request, url);
+    const publication = /^\/api\/publish\/([0-9a-f]{64})$/.exec(url.pathname);
+    if (asyncPublisher && publication && request.method === 'GET') {
+      const token = request.headers.get('authorization')?.slice(7);
+      if (!request.headers.get('authorization')?.startsWith('Bearer ') || !/^[a-fA-F0-9]{48}$/.test(token || '') ||
+          !safeEqualHex(sha256Hex(token), publication[1])) throw new HttpError(404, '找不到请求的内容');
+      const result = await asyncPublisher.status(publication[1]);
+      if (!result) throw new HttpError(404, '找不到请求的内容');
+      if (result.state === 'failed' && englishRequest(request)) {
+        result.error = englishError(payloadErrorText(result.error, true));
+      }
+      return jsonResponse(result);
+    }
     const parts = url.pathname.split('/').filter(Boolean).slice(1); // after "api"
     const method = request.method;
     if (parts[0] !== 'maps') throw new HttpError(404, '找不到请求的内容');
@@ -471,12 +567,15 @@ export function createApp(options) {
         const english = englishRequest(request);
         const shell = await assets.readHtmlShell(english, url);
         const rendered = await searchPages.page(url, shell, url.origin, english);
+        const body = asyncPublisher
+          ? rendered.body.replace('</head>', '<meta name="tf3-async-publish" content="1"></head>')
+          : rendered.body;
         const headers = new Headers(SECURITY_HEADERS);
         headers.set('Content-Type', rendered.contentType);
         headers.set('Cache-Control', 'no-cache');
         headers.set('Vary', 'Cookie');
         if (rendered.noindex || preview) headers.set('X-Robots-Tag', 'noindex');
-        return new Response(request.method === 'HEAD' ? null : rendered.body, { status: rendered.status, headers });
+        return new Response(request.method === 'HEAD' ? null : body, { status: rendered.status, headers });
       }
       const staticRes = await assets.serveStatic(request, url);
       if (staticRes && staticRes.status !== 404) return staticRes;

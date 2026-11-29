@@ -6,7 +6,7 @@ import type { ShoreTile, TerrainBounds } from './types.ts';
 export const CELLS = 64;
 export const SIDE = CELLS + 1;
 const MASK_BYTES = Math.ceil(SIDE * SIDE / 8);
-const HEADER = 4 + MASK_BYTES;
+export const SHORE_TILE_HEADER = 4 + MASK_BYTES;
 const RECORD = 6;
 const SADDLE = 0x8000;
 
@@ -20,10 +20,10 @@ export function packShoreTile(
     min = Math.min(min, height); max = Math.max(max, height);
   }
   if (min >= level || max < level) return null;
-  const bytes = new Uint8Array(HEADER + RECORD * CELLS * CELLS);
+  const bytes = new Uint8Array(SHORE_TILE_HEADER + RECORD * CELLS * CELLS);
   const data = new DataView(bytes.buffer);
   data.setUint16(0, tileId, true);
-  let end = HEADER;
+  let end = SHORE_TILE_HEADER;
   // Save rows run south to north. Canvas nodes run north to south and
   // sit at tile corners, unlike the overview's raster pixel centres.
   for (let y = 0; y < SIDE; y++) {
@@ -45,7 +45,7 @@ export function packShoreTile(
       end += RECORD;
     }
   }
-  data.setUint16(2, (end - HEADER) / RECORD, true);
+  data.setUint16(2, (end - SHORE_TILE_HEADER) / RECORD, true);
   return bytes.slice(0, end);
 }
 
@@ -59,24 +59,37 @@ export function cellMask(mask: Uint8Array, x: number, y: number): number {
     | (nodeLand(mask, i + SIDE + 1) << 2) | (nodeLand(mask, i + SIDE) << 3);
 }
 
-export function indexShoreTiles(bytes: Uint8Array, terrain: Pick<TerrainBounds, 'w' | 'h'>): Map<number, ShoreTile> {
-  const columns = terrain.w / 32, rows = terrain.h / 32;
+export function shoreTileLimit({ w, h }: Pick<TerrainBounds, 'w' | 'h'>): number {
+  const columns = w / 32, rows = h / 32;
   if (!Number.isInteger(columns) || !Number.isInteger(rows) || columns <= 0 || rows <= 0 || rows * columns > 65536) throw Error('无效的岸线尺寸');
+  return columns * rows;
+}
+
+// In v4 the two bytes of each cell index are in separate columns, and
+// form a delta from the previous index. The fraction bytes have no constraints.
+export function checkShoreCells(mask: Uint8Array, cells: Uint8Array, count: number, packed = false): void {
+  let previous = -1;
+  for (let j = 0; j < count; j++) {
+    const low = packed ? j : j * RECORD;
+    const word = cells[low] | (cells[low + (packed ? count : 1)] << 8);
+    const cell = (word & ~SADDLE) + (packed ? previous : 0);
+    const bits = cellMask(mask, cell % CELLS, Math.floor(cell / CELLS));
+    if (cell <= previous || cell >= 4096 || bits === 0 || bits === 15 || ((word & SADDLE) && bits !== 5 && bits !== 10)) throw Error('无效的岸线单元');
+    previous = cell;
+  }
+}
+
+export function indexShoreTiles(bytes: Uint8Array, terrain: Pick<TerrainBounds, 'w' | 'h'>): Map<number, ShoreTile> {
+  const limit = shoreTileLimit(terrain);
   const tiles = new Map<number, ShoreTile>(), data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let at = 0;
   while (at < bytes.length) {
-    if (at + HEADER > bytes.length) throw Error('岸线数据不完整');
+    if (at + SHORE_TILE_HEADER > bytes.length) throw Error('岸线数据不完整');
     const id = data.getUint16(at, true), count = data.getUint16(at + 2, true);
-    const start = at + HEADER, end = start + count * RECORD;
-    if (id >= columns * rows || tiles.has(id) || !count || count > 4096 || end > bytes.length) throw Error('无效的岸线分块');
+    const start = at + SHORE_TILE_HEADER, end = start + count * RECORD;
+    if (id >= limit || tiles.has(id) || !count || count > 4096 || end > bytes.length) throw Error('无效的岸线分块');
     const mask = bytes.subarray(at + 4, start);
-    let previous = -1;
-    for (let i = start; i < end; i += RECORD) {
-      const word = data.getUint16(i, true), cell = word & ~SADDLE;
-      const bits = cellMask(mask, cell % CELLS, Math.floor(cell / CELLS));
-      if (cell <= previous || cell >= 4096 || bits === 0 || bits === 15 || ((word & SADDLE) && bits !== 5 && bits !== 10)) throw Error('无效的岸线单元');
-      previous = cell;
-    }
+    checkShoreCells(mask, bytes.subarray(start, end), count);
     tiles.set(id, { mask, cells: bytes.subarray(start, end) });
     at = end;
   }

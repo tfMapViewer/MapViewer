@@ -1,5 +1,6 @@
 const messages = {
   "上传内容过大": "Upload too large.",
+  "发布任务已过期。": "This publication has expired.",
   "请求格式错误": "Invalid request format.",
   "请刷新本站页面后重试": "Refresh this page and try again.",
   "发布太频繁，请稍后再试": "Too many uploads. Try again later.",
@@ -10,6 +11,7 @@ const messages = {
   "地图数据无法解压或已损坏": "Map data could not be decompressed or is corrupt.",
   "查看器暂不支持这份存档，请选择其他存档。": "This save format is not supported yet. Choose another save.",
   "请刷新页面并重新打开原始存档后再发布。": "Refresh the page and reopen the original save before publishing.",
+  "发布队列已满，请稍后重试": "The publication queue is full. Try again shortly.",
   "请重试发布地图": "Retry publishing the map.",
   "找不到请求的内容": "Content not found.",
   "此操作不可用，请刷新页面后重试": "This action is unavailable. Refresh the page and try again.",

@@ -259,18 +259,17 @@ test('module import graph enforces parser / shared contract / viewer / client ad
     }
   }
 
-  // 5b. Cloudflare Worker adapter: only imports shared server modules and never Node-only server files
-  {
-    const workerFile = join(ROOT, 'deploy/cloudflare/worker.js');
-    const { deps } = collectDependencies(workerFile);
-    for (const dep of deps) {
+  // 5b. Cloudflare runtime can use its own adapter modules and the shared server.
+  const cloudflareAdapters = new Set(['deploy/cloudflare/worker.js', 'deploy/cloudflare/publication.js']);
+  for (const rel of cloudflareAdapters) {
+    for (const dep of collectDependencies(join(ROOT, rel)).deps) {
       if (!dep.target) {
-        assert.ok(!nodeOnlyBuiltins.has(dep.spec), `deploy/cloudflare/worker.js must not import Node-only builtin ${dep.spec}`);
+        assert.ok(!nodeOnlyBuiltins.has(dep.spec), `${rel} must not import Node-only builtin ${dep.spec}`);
         continue;
       }
       assert.ok(
-        dep.target.startsWith('server/') && dep.target !== 'server/node-adapter.js' && dep.target !== 'server/server.js',
-        `deploy/cloudflare/worker.js must only import shared server modules, found ${dep.spec}`,
+        cloudflareAdapters.has(dep.target) || sharedServerFiles.has(dep.target),
+        `${rel} must only import Cloudflare adapter or shared server modules, found ${dep.spec}`,
       );
     }
   }

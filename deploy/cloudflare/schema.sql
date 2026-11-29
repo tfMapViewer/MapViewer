@@ -37,3 +37,4 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 );
 CREATE INDEX IF NOT EXISTS rate_limits_expiry ON rate_limits (expires_at);
 CREATE TABLE IF NOT EXISTS removed_maps (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS publish_receipts (job_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, map_id TEXT);
