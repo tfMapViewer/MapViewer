@@ -411,6 +411,8 @@ export function createNodeServer(options = {}) {
     adminToken: options.adminToken ?? '',
     defaultEnglish: Boolean(options.defaultEnglish),
     adsenseMode: options.adsenseMode,
+    kofiEnabled: options.kofiEnabled,
+    kofiHandle: options.kofiHandle,
     adsTxtPublisher: options.adsTxtPublisher,
     adsTxtHosts: options.adsTxtHosts,
     englishHosts: options.englishHosts ?? '',

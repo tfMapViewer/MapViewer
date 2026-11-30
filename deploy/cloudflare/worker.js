@@ -183,6 +183,8 @@ export function createWorkerApp(env, overrides = {}) {
     adminToken: env.ADMIN_TOKEN || '',
     defaultEnglish,
     adsenseMode: env.ADSENSE_MODE,
+    kofiEnabled: env.KOFI_ENABLED === '1',
+    kofiHandle: env.KOFI_HANDLE,
     adsTxtPublisher: env.ADSENSE_PUBLISHER_ID,
     adsTxtHosts: env.ADSENSE_ADS_TXT_HOSTS,
     englishHosts: env.ENGLISH_HOSTS || '',

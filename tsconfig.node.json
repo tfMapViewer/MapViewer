@@ -17,6 +17,7 @@
   "include": [
     "src/shared/**/*.ts",
     "src/i18n/payload.ts",
+    "src/i18n/kofi-shell.ts",
     "src/i18n/request-language.ts",
     "src/parser/**/*.ts",
     "src/routing/*.mjs",

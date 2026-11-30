@@ -63,6 +63,7 @@ export interface ViewerHost {
   getViewingTicket(): number;
   openSave(input: SaveInput, callbacks: SaveLoadCallbacks): SaveLoadTask;
   applyLanguage(lang: string): void;
+  onMapPublished?(): void;
 }
 
 export type LanguageChangeDecision = 'ready' | 'deferred' | 'blocked';
@@ -1025,6 +1026,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
         pageVisit(location.pathname);
         viewedMap(m.id);
         toast(ui('发布成功', 'Map published'));
+        host.onMapPublished?.();
       }
       publishedOk = true;
     } catch (err: unknown) {

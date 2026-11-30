@@ -133,6 +133,7 @@ function loadViewer(): Promise<ViewerController> {
       getViewingTicket: () => viewing,
       openSave,
       applyLanguage,
+      onMapPublished: () => kofiNudge.onMapPublished(),
     });
     return viewerInstance;
   }).catch(err => {
@@ -343,6 +344,161 @@ async function renderMine(): Promise<void> {
 }
 
 // ---- routing
+function setupKofiNudge(): { onPageChange(id: string): void; onMapPublished(): void } {
+  const kofi = document.querySelector<HTMLAnchorElement>('.kofi-link');
+  if (!kofi) return { onPageChange() {}, onMapPublished() {} };
+
+  const TIMED_MS = 5 * 60 * 1000;
+  const EXPAND_DURATION_MS = 6500;
+  const PUBLISH_DELAY_MS = 650;
+  const VIEWER_SETTLE_MS = 1200;
+  const TIMED_KEY = 'tf3.kofi.timedShown';
+  const CLICKED_KEY = 'tf3.kofi.clicked';
+
+  const readFlag = (key: string): boolean => {
+    try { return sessionStorage.getItem(key) === '1'; } catch { return false; }
+  };
+  const writeFlag = (key: string): void => {
+    try { sessionStorage.setItem(key, '1'); } catch {}
+  };
+
+  const kofiPages = new Set(['home', 'community', 'viewer']);
+  let clicked = readFlag(CLICKED_KEY);
+  let timedDone = readFlag(TIMED_KEY);
+  let pendingTimed = false;
+  let kofiVisible = false;
+  let onViewer = false;
+  let hovering = false;
+  let focused = false;
+  let collapseOnLeave = false;
+
+  let elapsedMs = 0;
+  let visibleSince: number | null = document.hidden ? null : Date.now();
+  let timedTimer: number | null = null;
+  let triggerTimer: number | null = null;
+  let collapseTimer: number | null = null;
+
+  const clearTimer = (id: number | null): null => {
+    if (id !== null) window.clearTimeout(id);
+    return null;
+  };
+
+  const collapseNow = (): void => {
+    collapseTimer = clearTimer(collapseTimer);
+    collapseOnLeave = false;
+    kofi.classList.remove('kofi-expanded');
+  };
+
+  const scheduleCollapse = (delay: number): void => {
+    collapseTimer = clearTimer(collapseTimer);
+    collapseTimer = window.setTimeout(() => {
+      collapseTimer = null;
+      if (hovering || focused) {
+        collapseOnLeave = true;
+        return;
+      }
+      collapseNow();
+    }, delay);
+  };
+
+  const expand = (): void => {
+    if (!kofiVisible || clicked || document.hidden) return;
+    collapseOnLeave = false;
+    kofi.classList.add('kofi-expanded');
+    scheduleCollapse(EXPAND_DURATION_MS);
+  };
+
+  const fireTimedIfReady = (): void => {
+    if (timedDone || clicked) return;
+    if (kofiVisible && !document.hidden) {
+      timedDone = true;
+      pendingTimed = false;
+      writeFlag(TIMED_KEY);
+      expand();
+    } else {
+      pendingTimed = true;
+    }
+  };
+
+  const scheduleTimed = (): void => {
+    timedTimer = clearTimer(timedTimer);
+    if (timedDone || clicked || pendingTimed || visibleSince === null) return;
+    const remaining = Math.max(0, TIMED_MS - elapsedMs);
+    timedTimer = window.setTimeout(() => {
+      timedTimer = null;
+      elapsedMs = TIMED_MS;
+      fireTimedIfReady();
+    }, remaining);
+  };
+
+  const maybeCollapseAfterLeave = (): void => {
+    if (collapseOnLeave && !hovering && !focused) {
+      collapseOnLeave = false;
+      scheduleCollapse(800);
+    }
+  };
+
+  kofi.addEventListener('pointerenter', () => { hovering = true; });
+  kofi.addEventListener('pointerleave', () => { hovering = false; maybeCollapseAfterLeave(); });
+  kofi.addEventListener('focusin', () => { focused = true; });
+  kofi.addEventListener('focusout', () => { focused = false; maybeCollapseAfterLeave(); });
+  kofi.addEventListener('click', () => {
+    clicked = true;
+    writeFlag(CLICKED_KEY);
+    timedTimer = clearTimer(timedTimer);
+    triggerTimer = clearTimer(triggerTimer);
+    pendingTimed = false;
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (visibleSince !== null) {
+        elapsedMs += Date.now() - visibleSince;
+        visibleSince = null;
+      }
+      timedTimer = clearTimer(timedTimer);
+    } else {
+      visibleSince = Date.now();
+      if (pendingTimed && kofiVisible && !timedDone && !clicked) {
+        triggerTimer = clearTimer(triggerTimer);
+        triggerTimer = window.setTimeout(() => {
+          triggerTimer = null;
+          fireTimedIfReady();
+        }, VIEWER_SETTLE_MS);
+      } else {
+        scheduleTimed();
+      }
+    }
+  });
+
+  scheduleTimed();
+
+  return {
+    onPageChange(id: string): void {
+      kofiVisible = kofiPages.has(id);
+      onViewer = id === 'viewer';
+      triggerTimer = clearTimer(triggerTimer);
+      collapseNow();
+      if (kofiVisible && pendingTimed && !timedDone && !clicked && !document.hidden) {
+        triggerTimer = window.setTimeout(() => {
+          triggerTimer = null;
+          fireTimedIfReady();
+        }, VIEWER_SETTLE_MS);
+      }
+    },
+    onMapPublished(): void {
+      if (clicked || !onViewer) return;
+      triggerTimer = clearTimer(triggerTimer);
+      triggerTimer = window.setTimeout(() => {
+        triggerTimer = null;
+        expand();
+      }, PUBLISH_DELAY_MS);
+    },
+  };
+}
+
+const kofiNudge = setupKofiNudge();
+
 const resumeHosts: Record<string, string> = {
   home: '#home .secondary',
   mine: '#mine .board-head',
@@ -363,6 +519,7 @@ function showPage(id: string): void {
   resume.hidden = !resumeHost || !(resumeAfterReload || viewerInstance?.canResumeLocal());
   if (resumeHost) $(resumeHost).after(resume);
   $$('.page').forEach(p => { p.hidden = p.id !== id; });
+  kofiNudge.onPageChange(id);
   for (const link of $$('.top a[data-link]')) {
     if (link.getAttribute('href') === location.pathname) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -534,6 +691,9 @@ saveHelp.onkeydown = e => {
     saveHelp.open = false;
     $('#save-help summary').focus();
   }
+};
+saveHelp.ontoggle = () => {
+  if (saveHelp.open) $('#save-help .help-pop').scrollIntoView({ block: 'nearest' });
 };
 
 for (const button of $$('[data-open-save]')) {

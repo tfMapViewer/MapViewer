@@ -6,6 +6,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { decodeMap, summarize, PayloadError, SUPPORTED_VERSIONS } from '../dist/node/shared/mapdata.js';
 import { payloadErrorText } from '../dist/node/i18n/payload.js';
+import { renderKofiLink } from '../dist/node/i18n/kofi-shell.js';
 import { siteLanguageResolver } from '../dist/node/i18n/request-language.js';
 import { discovery, robots } from './discovery.js';
 import { englishError } from './messages.js';
@@ -575,6 +576,7 @@ export function createApp(options) {
       if (url.pathname === '/' || /^\/(m\/[^/]+|local|mine|community|privacy)$/.test(url.pathname)) {
         const english = englishRequest(request);
         let shell = await assets.readHtmlShell(english, url);
+        shell = renderKofiLink(shell, options.kofiEnabled, english, options.kofiHandle);
         if (options.adsenseMode === 'preview') {
           shell = shell.replace('</head>', '<meta name="tf3-community-ad" content="preview"></head>');
         }

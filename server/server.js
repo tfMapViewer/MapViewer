@@ -21,6 +21,8 @@ export const server = createNodeServer({
   votesPerHour: Number(env.VOTES_PER_HOUR || 300),
   adminToken: env.ADMIN_TOKEN || '',
   adsenseMode: env.ADSENSE_MODE,
+  kofiEnabled: env.KOFI_ENABLED === '1',
+  kofiHandle: env.KOFI_HANDLE,
   adsTxtPublisher: env.ADSENSE_PUBLISHER_ID,
   adsTxtHosts: env.ADSENSE_ADS_TXT_HOSTS,
   englishHosts: env.ENGLISH_HOSTS || '',

@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { siteLanguageResolver } from './src/i18n/request-language.ts';
+import { renderKofiLink } from './src/i18n/kofi-shell.ts';
 import { defineConfig } from 'vite';
 import shellMessages from './src/i18n/shell-en.json' with { type: 'json' };
 
@@ -28,10 +29,12 @@ export default defineConfig({
     enforce: 'post',
     configureServer(server) {
       return () => server.middlewares.use(async (req, res, next) => {
-        if (req.url?.split('?')[0] !== '/index.html' || !englishRequest(req)) return next();
+        if (req.url?.split('?')[0] !== '/index.html') return next();
         try {
           const template = await readFile(resolve(server.config.root, 'index.html'), 'utf8');
-          const html = await server.transformIndexHtml('/index.html', englishShell(template), req.originalUrl);
+          const english = englishRequest(req);
+          const shell = renderKofiLink(english ? englishShell(template) : template, process.env.KOFI_ENABLED === '1', english, process.env.KOFI_HANDLE);
+          const html = await server.transformIndexHtml('/index.html', shell, req.originalUrl);
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
           res.setHeader('Cache-Control', 'no-store');
           res.end(html);
