@@ -431,7 +431,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     updateOrientation(true);
     updateTerrainKeys();
     layerBox('houses').disabled = !map.townBlocks?.length;
-    const hasIsland = view.landmarks.some(p => p.landmark?.id === 'lighthouse' && p.plan);
+    const hasIsland = view.plannedSites.some(p => p.landmark?.id === 'lighthouse' && p.plan);
     for (const layer of ['islandTerrain', 'islandStructure']) {
       (layerBox(layer).closest('label') as HTMLElement).hidden = !hasIsland;
     }

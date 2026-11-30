@@ -301,6 +301,7 @@ const data: ResourceDictionary = {
   "WAREHOUSE_GOODS_NAME": "Goods Warehouse",
   "WAREHOUSE_LIQUID_NAME": "Liquid Warehouse",
   "WAREHOUSE_UNIVERSAL_NAME": "Universal Warehouse",
+  "Cleaning Plant": "Cleaning Plant",
   "{townName} Warehouse": "{townName} Warehouse",
   "Invisible Model": "Invisible Model",
   "Taxi Signal": "Taxi Signal",

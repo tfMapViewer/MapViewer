@@ -90,6 +90,7 @@ export type PlotSurfaceId =
   | 'forest';
 
 export interface FacilityRecord {
+  disableStation?: true;
   path: string;
   x: number;
   y: number;

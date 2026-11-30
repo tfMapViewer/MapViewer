@@ -2,7 +2,7 @@ import { componentPositions } from './component-index.ts';
 import { packShoreTile } from '../shared/shore4.ts';
 import { SUPPORTED_VERSIONS } from '../shared/formats.ts';
 import { isLandmarkConstruction, isLandmarkModel, landmarkIdentity } from '../shared/landmarks.ts';
-import { localResourcePath } from '../shared/resource-id.ts';
+import { isCleaningPlant, localResourcePath } from '../shared/resource-id.ts';
 import { missionEntities, resourceKey } from '../shared/resource-keys.ts';
 import { classifyGround, groundPerimeter } from './site-ground.ts';
 import type { GroundOwner } from './site-ground.ts';
@@ -599,9 +599,17 @@ export async function collectSave(
   const constructions = ents ? constructionEntities(ents) : undefined;
   const linked = constructions?.placed;
   const mission = missionEntities(packages);
-  if (mission && linked) {
+  if (linked) {
     for (const [c, id] of linked) {
-      if (!Object.hasOwn(mission, id)) continue;
+      if (isCleaningPlant(c.path)) {
+        const plant = facility(c, []);
+        fields(c.params, (key, raw) => {
+          if (key === 'disableStation' && U(raw) === 1 && B(raw + 4)) plant.disableStation = true;
+        });
+        plant.entityId = id;
+        c.fac = plant;
+      }
+      if (!mission || !Object.hasOwn(mission, id)) continue;
       // Mission facilities such as the festival stage can also be ordinary asset constructions.
       c.fac ??= facility(c, []);
       c.fac.entityId = id;

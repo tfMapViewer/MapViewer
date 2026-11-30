@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { decodeMap, encodeMap } from '../dist/node/shared/mapdata.js';
 import { parseSvg } from '../dist/node/viewer/assets.js';
 import { MapView, buildPoints } from '../dist/node/viewer/map-view.js';
 
@@ -54,6 +55,21 @@ test('buildPoints sets warehouse to the source facility record or null', () => {
   assert.equal(warehousePoint?.warehouse, warehouse);
   assert.equal(stationPoint?.warehouse, null);
   assert.equal(cityPoint?.warehouse, undefined);
+});
+
+test('cleaning plants retain their station variant and saved name in shared maps, with artwork scoped to base', async () => {
+  const path = 'game_mechanics/emission/pollution_cleanup_facility.con';
+  const plant = { path, name: 'Player name', entityId: 17, x: 8, y: 8, slots: [], axes: [0, -1, 1, 0] };
+  const map = {
+    version: 605, date: null, edges: [], cities: [],
+    terrain: { w: 16, h: 16, left: 0, top: 128, pixels: new Uint8Array(256).fill(20) },
+    fac: [plant, { ...plant, path: 'base::/' + path, disableStation: true }, { ...plant, path: 'mod::/' + path }],
+  };
+  const shared = await decodeMap(await encodeMap(map));
+  assert.deepEqual(shared.fac, map.fac);
+  assert.deepEqual(buildPoints(shared).map(p => p.plan?.svg), [
+    '/assets/cleaning-plant/normal.svg', '/assets/cleaning-plant/no-station.svg', undefined,
+  ]);
 });
 
 test('MapView public framing and zoom anchor contracts match declarations', () => {

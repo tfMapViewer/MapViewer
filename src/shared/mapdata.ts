@@ -42,6 +42,7 @@ type SerializedFacilityRow = [
   (number | null)?,
   PlotRing[]?,
   Record<number, PlotSurfaceId>?,
+  true?,
 ];
 
 export interface SerializedMeta {
@@ -150,6 +151,7 @@ export async function encodeMap(map: MapData, extra: EncodeMapExtra = {}): Promi
       } else if (f.level != null) {
         row.push(f.level);
       }
+      if (f.disableStation) row[9] = true;
       return row;
     }),
     warnings: map.warnings || [],
@@ -375,10 +377,11 @@ export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCac
       if (Number.isSafeInteger(population) && population >= 0) city.population = population;
       return city;
     }),
-    fac: meta.fac.map(([path, x, y, axes, slots, name, level, plots, surfaces], i): FacilityRecord => {
+    fac: meta.fac.map(([path, x, y, axes, slots, name, level, plots, surfaces, disableStation], i): FacilityRecord => {
       checkPlots(plots, surfaces);
       return {
         ...refs.get(i),
+        ...(disableStation === true && { disableStation }),
         ...(plots && { plots }),
         ...(surfaces && { plotSurfaces: surfaces }),
         path,

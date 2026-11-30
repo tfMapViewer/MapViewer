@@ -1,4 +1,5 @@
 const data: Record<string, string | null> = {
+ "base::/game_mechanics/emission/pollution_cleanup_facility.con": "Cleaning Plant",
  "base::/warehouses/warehouse.con": "{townName} Warehouse",
  "base::/warehouses/warehouse_era_a_bulk.metacon": "WAREHOUSE_BULK_NAME",
  "base::/warehouses/warehouse_era_a_flatbed.metacon": "WAREHOUSE_FLATBED_NAME",

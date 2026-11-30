@@ -93,6 +93,7 @@ const data: ResourceDictionary = {
   "Chemicals": "化学物質",
   "City Bus": "都市バス",
   "Clay": "粘土",
+  "Cleaning Plant": "清掃工場",
   "Clothes": "衣類",
   "Coal": "石炭",
   "Coconut": "ココナッツ",

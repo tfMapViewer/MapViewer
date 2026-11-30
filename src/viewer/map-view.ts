@@ -5,7 +5,7 @@ import { COVER_EDGE, encodeCover } from './map-cover.ts';
 import { labelText, missionEntities, resourceKey } from './resource-names.ts';
 import { plotSurfaces } from './plot-surfaces.ts';
 import { industrialSurface } from '../shared/plot-surfaces.ts';
-import { localResourcePath } from '../shared/resource-id.ts';
+import { isCleaningPlant, localResourcePath } from '../shared/resource-id.ts';
 import {
   contrastInk,
   isOverviewFoldedLine,
@@ -144,7 +144,7 @@ export interface MapPoint {
   icon?: string;
   waterSite?: boolean;
   landmark?: LandmarkDefinition;
-  plan?: LandmarkPlan | null;
+  plan?: Pick<LandmarkPlan, 'svg' | 'radius'> | null;
   level?: number;
   shape?: ParsedShape | null;
   shapeReady?: Promise<void>;
@@ -467,6 +467,10 @@ export function buildPoints(map: MapData, dictionary?: ResourceDictionary | null
       station: local.startsWith('stations/'),
       industry: t,
       planId: entry?.id,
+      ...(isCleaningPlant(p.path) && { plan: {
+        svg: '/assets/cleaning-plant/' + (p.disableStation ? 'no-station' : 'normal') + '.svg',
+        radius: 76,
+      } }),
       icon,
     };
   });
@@ -562,7 +566,7 @@ export class MapView {
   map: MapData | null = null;
   points: MapPoint[] = [];
   industries: MapPoint[] = [];
-  landmarks: MapPoint[] = [];
+  plannedSites: MapPoint[] = [];
   sitePlots: SitePlot[] = [];
   airLanes: AirLaneTile[] = [];
   cx = 0;
@@ -817,7 +821,7 @@ export class MapView {
     }
     // Airport grass can precede or follow the individual module plots in the save.
     this.sitePlots.sort((a, b) => Number(b.underlay) - Number(a.underlay));
-    this.landmarks = this.points.filter(p => p.landmark);
+    this.plannedSites = this.points.filter(p => p.plan || p.hqSite);
     this.contourInterval = contourInterval(map.terrain.pixels);
     this.contourTiles = new Map();
     this.scaleZoom = null;
@@ -867,7 +871,7 @@ export class MapView {
   }
 
   get landmarkArtReady(): Promise<void[]> {
-    return Promise.all(this.landmarks.filter(p => p.plan || p.hqSite).map(p => loadLandmark(this, p)));
+    return Promise.all(this.plannedSites.map(p => loadSitePlan(this, p)));
   }
 
   get mapArtReady(): Promise<(ParsedShape | null)[] | undefined> {
@@ -1201,7 +1205,7 @@ export class MapView {
     const filter = this.industryFilter();
     for (const p of this.points) {
       const shape = p.shape || (p.planId ? (this.art?.industryBases.get(p.planId) || this.art?.industryShapes.get(p.planId)) : null);
-      if (!shape || !this.isEnabled(p.landmark ? 'landmarks' : 'industry') || !p.axes) continue;
+      if (!shape || !this.isEnabled(p.landmark ? 'landmarks' : p.industry ? 'industry' : 'fac') || !p.axes) continue;
       if (p.industry && filter && filter !== p.industry) continue;
       const [a, b, c, d] = p.axes, det = a * d - b * c;
       const dx = x - p.x, dy = y - p.y;
@@ -1536,7 +1540,7 @@ function loadInto(
   return promise;
 }
 
-function loadLandmark(view: MapView, point: MapPoint): Promise<void> {
+function loadSitePlan(view: MapView, point: MapPoint): Promise<void> {
   return (point.shapeReady ??= (async () => {
     const assembled = point.hqSite && point.axes
       ? await headquartersShape(point.hqSite, { x: point.x, y: point.y, axes: point.axes }).catch(() => null)
@@ -1654,21 +1658,25 @@ function renderWorld(
     }
     ctx.restore();
   }
-  if (v.isEnabled('landmarks')) {
-    for (const p of v.landmarks) {
-      if ((!p.plan && !p.hqSite) || !p.axes) continue;
-      const [a, b, c, d] = p.axes;
-      const radius = p.shape?.radius ?? p.plan?.radius ?? Infinity;
-      const provisional = p.shape ? undefined : p.hqWorldRadius;
-      const rx = provisional ?? radius * Math.hypot(a, c), ry = provisional ?? radius * Math.hypot(b, d);
-      if (p.x + rx < view[0] || p.x - rx > view[2] || p.y + ry < view[1] || p.y - ry > view[3]) continue;
-      if (!p.shape) { void loadLandmark(v, p); continue; }
-      ctx.save();
-      ctx.transform(a, b, c, d, p.x, p.y);
-      const lighthouse = p.landmark?.id === 'lighthouse';
-      drawPlan(ctx, p.shape, !lighthouse || v.isEnabled('islandTerrain'), !lighthouse || v.isEnabled('islandStructure'));
-      ctx.restore();
-    }
+  for (const p of v.plannedSites) {
+    if (!v.isEnabled(p.landmark ? 'landmarks' : 'fac') || !p.axes) continue;
+    const [a, b, c, d] = p.axes;
+    const radius = p.shape?.radius ?? p.plan?.radius ?? Infinity;
+    const provisional = p.shape ? undefined : p.hqWorldRadius;
+    const rx = provisional ?? radius * Math.hypot(a, c), ry = provisional ?? radius * Math.hypot(b, d);
+    if (p.x + rx < view[0] || p.x - rx > view[2] || p.y + ry < view[1] || p.y - ry > view[3]) continue;
+
+    ctx.save();
+    ctx.transform(a, b, c, d, p.x, p.y);
+    const lighthouse = p.landmark?.id === 'lighthouse';
+    if (!p.shape) {
+      void loadSitePlan(v, p);
+      if (!p.landmark) {
+        ctx.fillStyle = '#bdb9a8';
+        ctx.fillRect(-45, -55.3454, 92, 95.3454);
+      }
+    } else drawPlan(ctx, p.shape, !lighthouse || v.isEnabled('islandTerrain'), !lighthouse || v.isEnabled('islandStructure'));
+    ctx.restore();
   }
   drawIndustries(ctx, v, view);
   if (v.isEnabled('fac')) {

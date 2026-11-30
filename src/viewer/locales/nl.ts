@@ -93,6 +93,7 @@ const data: ResourceDictionary = {
   "Chemicals": "Chemicaliën",
   "City Bus": "Stadsbus",
   "Clay": "Klei",
+  "Cleaning Plant": "Zuiveringsinstallatie",
   "Clothes": "Kleding",
   "Coal": "Steenkool",
   "Coconut": "kokosnoot",
