@@ -10,15 +10,36 @@
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="/" data-link><img src="/favicon.svg" width="26" height="26" alt="">狂热运输3存档查看器</a>
-  <!-- kofi-link -->
-  <nav aria-label="主导航">
-    <a href="/community" data-link>社区地图</a>
-    <a href="/mine" data-link>我的发布</a>
-    <button aria-describedby="local-privacy" data-open-save id="open-file" class="btn primary" type="button">打开存档</button>
-    <select id="site-language" aria-label="界面语言" hidden></select>
-    <input data-file id="file" type="file" accept=".sav,.zip" hidden>
-  </nav>
+  <a class="brand" href="/" aria-label="狂热运输3存档查看器" data-link><img src="/favicon.svg" width="26" height="26" alt=""><span>狂热运输3存档查看器</span></a>
+  <div id="viewer-heading" hidden>
+    <div class="map-heading-text">
+      <h1 id="v-title" dir="auto"></h1>
+      <p id="v-summary" class="muted" aria-hidden="true"></p>
+    </div>
+    <button class="btn" id="meta-toggle" type="button" aria-controls="map-details" aria-expanded="false">详情</button>
+    <div id="map-details" class="glass">
+      <p id="v-full-title" dir="auto"></p>
+      <div id="v-meta" class="muted"></div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <!-- kofi-link -->
+    <nav aria-label="主导航">
+      <button id="nav-toggle" class="btn" type="button" aria-controls="site-destinations" aria-expanded="false">菜单</button>
+      <div id="site-destinations">
+        <a href="/community" data-link>社区地图</a>
+        <a href="/mine" data-link>我的发布</a>
+      </div>
+      <button aria-describedby="local-privacy" data-open-save id="open-file" class="btn primary" type="button">打开存档</button>
+      <label class="btn site-language-control" title="界面语言" hidden>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>
+        </svg>
+        <select id="site-language" aria-label="界面语言"></select>
+      </label>
+      <input data-file id="file" type="file" accept=".sav,.zip" hidden>
+    </nav>
+  </div>
 </header>
 
 
@@ -125,10 +146,6 @@
     <canvas id="map" aria-label="存档地图"></canvas>
     <div id="viewer-controls">
       <div class="float-top">
-        <div class="glass vtitle">
-          <h1 id="v-title"></h1><button class="btn" id="meta-toggle" aria-controls="v-meta" aria-expanded="false">详情</button>
-          <div id="v-meta" class="muted"></div>
-        </div>
         <div class="action-stack">
           <div id="v-actions" class="glass vactions"></div>
           <details id="export" class="map-popover" name="viewer-panel">

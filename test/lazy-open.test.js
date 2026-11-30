@@ -19,6 +19,8 @@ before(async () => {
   dir = await mkdtemp(join(tmpdir(), 'tf3-lazy-'));
   process.env.DATA_DIR = dir;
   process.env.ENGLISH_HOSTS = 'localhost';
+  process.env.KOFI_ENABLED = '1';
+  process.env.KOFI_HANDLE = 'example';
   process.env.TRUST_PROXY = '1';
   ({ server } = await import('../server/server.js'));
   await new Promise(ok => server.listen(0, '127.0.0.1', ok));
@@ -675,7 +677,12 @@ test('one build opens ZIP saves, exports and shares maps across both site langua
   const archive = Buffer.from(await (await zip.close()).arrayBuffer());
   const englishBase = base.replace('127.0.0.1', 'localhost');
   for (const [origin, english] of [[englishBase, true], [base, false]]) {
-    const page = await browser.newPage({ locale: english ? 'zh-CN' : 'en-US' });
+    const page = await browser.newPage({
+      locale: english ? 'zh-CN' : 'en-US',
+      viewport: english ? { width: 1280, height: 800 } : { width: 390, height: 844 },
+      hasTouch: !english,
+      isMobile: !english,
+    });
     t.after(() => page.close());
     await page.setExtraHTTPHeaders({ 'X-Forwarded-Host': english ? '127.0.0.1' : 'localhost' });
     const requested = [];
@@ -695,14 +702,20 @@ test('one build opens ZIP saves, exports and shares maps across both site langua
     assert.equal(await page.textContent('#ov-text'), english ? 'Choose a save to preview' : '请选择要预览的存档');
     await page.selectOption('#ov-choices', { label: save.name });
     await page.waitForSelector('#publish:not([hidden])');
-    assert.equal(await page.textContent('#v-title'), save.name);
+    assert.equal(await page.textContent('.top #v-title'), save.name);
+    assert.equal(await page.locator('#map-details').isVisible(), false);
+    await page.click('#meta-toggle');
+    assert.match(await page.textContent('#v-meta'), english ? /Local preview/ : /本地预览/);
+    assert.equal(await page.locator('#map-details').isVisible(), true);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#map-details').isVisible(), false);
     assert.ok(requested.some(path => path.includes(english ? '/en-' : '/zh_CN-')));
     await page.click('#export summary');
     const downloaded = page.waitForEvent('download');
     await page.locator('#export-form button[type=submit]').first().click();
     assert.equal((await downloaded).suggestedFilename(), '玩家地图.png');
 
-    const title = '社区地图 $& <' + (english ? 'EN' : 'ZH') + '>';
+    const title = '社区地图 $& <' + (english ? 'EN' : 'ZH') + '> Leawood–Portland Commuter Rail and Freight';
     await page.click('#publish summary');
     await page.fill('#publish-form [name=title]', title);
     await page.fill('#publish-form [name=author]', '作者');
@@ -724,9 +737,34 @@ test('one build opens ZIP saves, exports and shares maps across both site langua
     assert.match(preview, /社区地图 \$&amp; &lt;/);
     assert.ok(preview.includes(english ? '作者：作者。' : 'By 作者.'));
     await page.waitForSelector('#overlay', { state: 'hidden' });
-    assert.equal(await page.textContent('#v-title'), title);
+    assert.equal(await page.textContent('.top #v-title'), title);
+    if (!english) await page.setViewportSize({ width: 320, height: 720 });
+    const heading = await page.locator('#viewer-heading').boundingBox();
+    const viewport = page.viewportSize();
+    assert.ok(Math.abs(heading.x + heading.width / 2 - viewport.width / 2) < 2);
+    for (const selector of ['#open-file', '#site-language', '.kofi-link']) {
+      const box = await page.locator(selector).boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= viewport.width, selector);
+    }
+    const language = page.getByRole('combobox', { name: english ? '界面语言' : 'Interface language' });
+    assert.equal(await language.locator('option:checked').textContent(), english ? '简体中文' : 'English');
+    assert.ok(await language.evaluate(select => {
+      const { x, y, width, height } = select.getBoundingClientRect();
+      return width === height && width <= 44 && document.elementFromPoint(x + width / 2, y + height / 2) === select;
+    }));
+    if (!english) {
+      assert.equal((await page.locator('.kofi-link').boundingBox()).y, (await page.locator('#open-file').boundingBox()).y);
+    }
+    await page.click('#meta-toggle');
+    assert.equal(await page.textContent('#v-full-title'), title);
+    assert.match(await page.textContent('#v-meta'), english ? /作者 作者/ : /By 作者/);
     assert.ok((await page.title()).endsWith(english ? '狂热运输3存档查看器' : 'Transport Fever 3 Save Viewer'));
-    await page.goto(otherOrigin + '/community');
+    if (!english) await page.click('#nav-toggle');
+    await page.locator('.top a[href="/community"]').click();
+    await page.waitForURL(otherOrigin + '/community');
+    assert.equal(await page.locator('#viewer-heading').isVisible(), false);
+    assert.equal(await page.locator('#nav-toggle').isVisible(), false);
+    assert.equal(await page.locator('.top a[href="/community"]').isVisible(), true);
     await page.getByRole('link', { name: title, exact: true }).first().waitFor();
   }
 });

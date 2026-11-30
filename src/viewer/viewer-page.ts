@@ -57,6 +57,7 @@ declare global {
 
 export interface ViewerHost {
   showPage(id: string): void;
+  setMapHeading(title: string, summary?: string, notes?: HTMLElement[]): void;
   showError(title: string, text: string): void;
   navigate(path: string, replace?: boolean, state?: unknown): void;
   route(): void;
@@ -317,18 +318,18 @@ export function createViewerController(host: ViewerHost): ViewerController {
   $('#fill').onclick = () => view.fit('cover', true);
   $('#fit').onclick = () => view.fit('contain', true);
   const zoomTools = $('.zoom-tools');
-  const vtitle = $('.vtitle');
+  const bottomControls = $('.float-bottom');
   const dockEl = $('.dock');
   const scaleEl = $('#map-scale');
   const controlsEl = $('#viewer-controls');
   const syncControlMetrics = (): void => {
     controlsEl.style.setProperty('--zoom-tools-width', zoomTools.offsetWidth + 'px');
-    controlsEl.style.setProperty('--vtitle-bottom', (vtitle.offsetTop + vtitle.offsetHeight + 10) + 'px');
+    controlsEl.style.setProperty('--bottom-controls-height', bottomControls.offsetHeight + 'px');
     controlsEl.style.setProperty('--dock-width', dockEl.offsetWidth + 'px');
     controlsEl.style.setProperty('--scale-width', scaleEl.offsetWidth + 'px');
   };
   const controlResizeObserver = new ResizeObserver(syncControlMetrics);
-  for (const target of [zoomTools, vtitle, dockEl, scaleEl]) controlResizeObserver.observe(target);
+  for (const target of [zoomTools, bottomControls, dockEl, scaleEl]) controlResizeObserver.observe(target);
   $('#plus').onclick = () => view.zoomByButton(1.6);
   $('#minus').onclick = () => view.zoomByButton(1 / 1.6);
   $$<HTMLInputElement>('[data-layer]').forEach(a => { a.onchange = () => view.draw(); });
@@ -387,7 +388,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     if (!(e.target as Element | null)?.closest('.map-popover, #site-language')) closePopovers();
   });
   document.addEventListener('keydown', e => {
-    if (e.key !== 'Escape' || $('#viewer').hidden) return;
+    if (e.defaultPrevented || e.key !== 'Escape' || $('#viewer').hidden) return;
     if (document.querySelector('dialog[open]')) return;
     const panel = popovers.find(p => p.open);
     if (panel) {
@@ -640,10 +641,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     }
   }
   function restoreMetaExpanded(expanded?: boolean): void {
-    const button = $('#meta-toggle');
-    const isExpanded = Boolean(expanded);
-    button.setAttribute('aria-expanded', String(isExpanded));
-    button.textContent = isExpanded ? ui('收起', 'Collapse') : ui('详情', 'Details');
+    $('#meta-toggle').setAttribute('aria-expanded', String(Boolean(expanded)));
   }
   function saveSharedReloadState(id: string): void {
     const state: SharedReloadState = {
@@ -703,7 +701,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       control.addEventListener('input', () => { if (location.pathname === '/local') rememberLocalView(); });
     }
   }
-  $('#meta-toggle').addEventListener('click', () => { if (location.pathname === '/local') rememberLocalView(); });
+  $('#meta-toggle').addEventListener('change', rememberLocalView);
   publishForm.addEventListener('input', rememberLocalView);
 
   function saveLocalEntry(): void {
@@ -809,11 +807,10 @@ export function createViewerController(host: ViewerHost): ViewerController {
     }
     host.showPage('viewer');
     document.title = local.name.replace(/\.sav$/i, '') + ui(' · 本地预览 · 狂热运输3存档查看器', ' · Local preview · Transport Fever 3 Save Viewer');
-    $('#v-title').textContent = local.name;
     $('#share').hidden = true;
     $('#v-actions').replaceChildren();
     if (!local.map) {
-      $('#v-meta').textContent = local.remote ? ui('Mod Hub 预览', 'Mod Hub preview') : ui('本地预览 · 尚未发布', 'Local preview · Unpublished');
+      host.setMapHeading(local.name, local.remote ? ui('Mod Hub 预览', 'Mod Hub preview') : ui('本地预览 · 尚未发布', 'Local preview · Unpublished'));
       publishDetails.hidden = true;
       view.map = null;
       view.draw();
@@ -829,11 +826,11 @@ export function createViewerController(host: ViewerHost): ViewerController {
     }
     overlay();
     const s = summarize(local.map);
-    $('#v-meta').replaceChildren(
+    host.setMapHeading(local.name,
       (local.remote ? ui('Mod Hub 预览', 'Mod Hub preview') : ui('本地预览', 'Local preview'))
         + (s.date ? ui(` · 游戏日期 ${fmtDate(s.date + 'T12:00:00')}`, ` · Game date ${fmtDate(s.date + 'T12:00:00')}`) : '')
         + ` · ${statLine(s)} · ${s.widthKm}×${s.heightKm} km`,
-      ...readingNotes(local.map),
+      readingNotes(local.map),
     );
     if (view.map !== local.map) {
       const largest = local.map.cities.reduce((best, city) => !best || city.buildings > best.buildings ? city : best, null as (typeof local.map.cities)[number] | null);
@@ -1128,15 +1125,14 @@ export function createViewerController(host: ViewerHost): ViewerController {
   function renderSharedHeader(m: PublicMapRecord, openShare = false): void {
     if (location.pathname !== '/m/' + m.id) return;
     document.title = m.title + ui(' · 狂热运输3存档查看器', ' · Transport Fever 3 Save Viewer');
-    $('#v-title').textContent = m.title;
-    $('#v-meta').textContent = [
+    const summary = [
       m.author && ui('作者 ', 'By ') + m.author,
       ui(fmtDate(m.createdAt) + ' 发布', 'Published ' + fmtDate(m.createdAt)),
       m.stats.date && ui('游戏日期 ', 'Game date ') + fmtDate(m.stats.date + 'T12:00:00'),
       statLine(m.stats),
       `${m.stats.widthKm}×${m.stats.heightKm} km`,
     ].filter(Boolean).join(' · ');
-    $('#v-meta').append(...readingNotes(view.map));
+    host.setMapHeading(m.title, summary, readingNotes(view.map));
     $('#v-actions').replaceChildren(
       voteButtons(m),
       ...(mine.get(m.id) ? ownerControls(m, () => renderSharedHeader(m), host.navigate) : []),
@@ -1149,8 +1145,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     publishDetails.hidden = true;
     shareDetails.hidden = true;
     $('#v-actions').replaceChildren();
-    $('#v-title').textContent = ui('正在加载…', 'Loading…');
-    $('#v-meta').textContent = '';
+    host.setMapHeading(ui('正在加载…', 'Loading…'));
     view.map = null;
     view.draw();
     let source = ui('分享地图', 'Shared map');

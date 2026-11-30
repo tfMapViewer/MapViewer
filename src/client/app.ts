@@ -23,7 +23,7 @@ const language = $<HTMLSelectElement>('#site-language');
 language.add(new Option('简体中文', 'zh-CN'));
 language.add(new Option('English', 'en'));
 language.value = document.documentElement.lang;
-language.hidden = false;
+$('.site-language-control').hidden = false;
 function refreshPrivacySettings(): void {
   const choice = statisticsChoice();
   $('#stats-prompt').hidden = Boolean(choice) || location.pathname === '/privacy';
@@ -127,6 +127,7 @@ function loadViewer(): Promise<ViewerController> {
   return (viewerModulePromise ??= import('../viewer/viewer-page.ts').then(mod => {
     viewerInstance = mod.createViewerController({
       showPage,
+      setMapHeading,
       showError,
       navigate,
       route,
@@ -158,12 +159,43 @@ $('#cancel-edit').onclick = () => $<HTMLDialogElement>('#edit-dialog').close();
 $('#edit-dialog').addEventListener('cancel', e => {
   if ($<HTMLButtonElement>('#cancel-edit').disabled) e.preventDefault();
 });
-$('#meta-toggle').onclick = e => {
-  const button = e.currentTarget as HTMLButtonElement;
-  const expanded = button.getAttribute('aria-expanded') !== 'true';
+const headerDisclosures = [
+  { button: $('#meta-toggle'), panel: $('#map-details') },
+  { button: $('#nav-toggle'), panel: $('#site-destinations') },
+];
+function closeHeaderDisclosures(): void {
+  for (const { button } of headerDisclosures) button.setAttribute('aria-expanded', 'false');
+}
+function changeHeaderDisclosure(button: HTMLElement, expanded: boolean): void {
+  if (button.getAttribute('aria-expanded') === String(expanded)) return;
   button.setAttribute('aria-expanded', String(expanded));
-  button.textContent = expanded ? ui('收起', 'Collapse') : ui('详情', 'Details');
-};
+  button.dispatchEvent(new Event('change'));
+}
+for (const { button, panel } of headerDisclosures) {
+  button.onclick = () => {
+    changeHeaderDisclosure(button, button.getAttribute('aria-expanded') !== 'true');
+  };
+  document.addEventListener('click', e => {
+    const target = e.target as Node;
+    if (target !== language && !button.contains(target) && !panel.contains(target)) changeHeaderDisclosure(button, false);
+  });
+}
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+  const disclosure = headerDisclosures.find(({ button }) => button.offsetWidth && button.getAttribute('aria-expanded') === 'true');
+  if (!disclosure) return;
+  changeHeaderDisclosure(disclosure.button, false);
+  disclosure.button.focus();
+  e.preventDefault();
+});
+
+function setMapHeading(title: string, summary = '', notes: HTMLElement[] = []): void {
+  $('#v-title').textContent = title;
+  $('#v-full-title').textContent = title;
+  $('#v-summary').textContent = summary;
+  $('#v-meta').replaceChildren(summary, ...notes);
+  $('#meta-toggle').hidden = !summary;
+}
 
 // ---- leaderboard
 const boardPageSize = 24;
@@ -519,6 +551,8 @@ function showPage(id: string): void {
   resume.hidden = !resumeHost || !(resumeAfterReload || viewerInstance?.canResumeLocal());
   if (resumeHost) $(resumeHost).after(resume);
   $$('.page').forEach(p => { p.hidden = p.id !== id; });
+  $('#viewer-heading').hidden = id !== 'viewer';
+  if (id !== 'viewer') closeHeaderDisclosures();
   kofiNudge.onPageChange(id);
   for (const link of $$('.top a[data-link]')) {
     if (link.getAttribute('href') === location.pathname) link.setAttribute('aria-current', 'page');
@@ -560,8 +594,7 @@ function showViewerShell(title: string, source: string, status: string): void {
   $('#publish').hidden = true;
   $('#share').hidden = true;
   $('#v-actions').replaceChildren();
-  $('#v-title').textContent = title;
-  $('#v-meta').textContent = '';
+  setMapHeading(title);
   overlay(source, status, null);
 }
 
@@ -620,8 +653,7 @@ function route(): void {
   pendingOpenRequest = null;
   const ticket = ++viewing;
   viewerInstance?.onRouteChange(path);
-  $('#meta-toggle').textContent = ui('详情', 'Details');
-  $('#meta-toggle').setAttribute('aria-expanded', 'false');
+  closeHeaderDisclosures();
   saveHelp.open = false;
   let m: RegExpMatchArray | null;
   if (['/', '/index.html', '/index.en.html'].includes(path)) showPage('home');
