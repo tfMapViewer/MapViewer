@@ -385,6 +385,25 @@ test('viewer line drawer, route strip, overlap modes and hub lookup work end-to-
     assert.equal(await page.locator('#strip-legend, #line-opt-estimate, #line-opt-history').count(), 0);
     assert.equal(await page.locator('#line-opt-hubs').isChecked(), false);
 
+    await page.locator('#places').press('End');
+    assert.match(await page.textContent('#info'), /临河枢纽/);
+    assert.equal(await page.locator('#line-toggle').getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('#places').inputValue(), '');
+
+    await page.click('#line-toggle');
+    await page.locator('#places').press('Alt+ArrowDown');
+    await page.waitForSelector('#line-drawer', { state: 'hidden' });
+    await page.keyboard.press('Escape');
+    await page.click('#layer-menu summary');
+    await page.click('#places');
+    assert.equal(await page.locator('#layer-menu').evaluate(panel => panel.open), false);
+    await page.keyboard.press('Escape');
+    await page.click('#line-toggle');
+    await page.locator('#layer-menu summary').press('Enter');
+    await page.waitForSelector('#line-drawer', { state: 'hidden' });
+    await page.click('#line-toggle');
+    assert.equal(await page.locator('#layer-menu').evaluate(panel => panel.open), false);
+
     // Clicking empty map area does NOT auto-close the persistent left drawer.
     await page.mouse.click(960, 420);
     await page.waitForTimeout(100);

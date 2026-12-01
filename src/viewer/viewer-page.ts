@@ -371,6 +371,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     if (!placesSelect.value) return;
     const p = view.points[+placesSelect.value];
     if (!p) return;
+    activatePlaces();
     if (p.industry) {
       industryKindSelect.value = '';
       layerBox('industry').checked = true;
@@ -387,6 +388,17 @@ export function createViewerController(host: ViewerHost): ViewerController {
     for (const panel of popovers) panel.open = false;
   }
   linePanel = createLinePanel(view, { closePopovers });
+  function activatePlaces(): void {
+    closePopovers();
+    linePanel?.collapse();
+  }
+  placesSelect.addEventListener('pointerdown', activatePlaces);
+  placesSelect.addEventListener('keydown', e => {
+    if (['Enter', ' ', 'ArrowDown', 'ArrowUp', 'F4'].includes(e.key)) activatePlaces();
+  });
+  $('#layer-menu').addEventListener('toggle', e => {
+    if ((e.currentTarget as HTMLDetailsElement).open) linePanel?.collapse();
+  });
   document.addEventListener('pointerdown', e => {
     if (!(e.target as Element | null)?.closest('.map-popover, #site-language')) closePopovers();
   });

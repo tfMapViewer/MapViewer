@@ -474,6 +474,23 @@ body.dragging .drag-veil { display: grid; }
 .dock .btn { font-size: 12px; padding-inline: 8px; }
 #places { max-width: min(210px, 100%); font-size: 13px; }
 .dock .panel { left: 0; bottom: calc(100% + 7px); }
+@media (prefers-reduced-motion: no-preference) {
+  #line-drawer, #layer-menu .layer-panel {
+    transition: opacity 140ms ease-out, transform 140ms ease-out, display 140ms allow-discrete;
+  }
+  #layer-menu::details-content { transition: content-visibility 140ms allow-discrete; }
+  #line-drawer[hidden], #layer-menu:not([open]) .layer-panel {
+    opacity: 0;
+    transform: translateY(6px);
+    pointer-events: none;
+  }
+  @starting-style {
+    #line-drawer:not([hidden]), #layer-menu[open] .layer-panel {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+}
 .layer-options { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 4px; min-width: 0; margin: 0; padding: 0 0 8px; border: 0; border-bottom: 1px solid var(--border); }
 .layer-options legend { padding: 0 0 6px; font-size: 13px; font-weight: 600; }
 .annotation-options { display: grid; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }

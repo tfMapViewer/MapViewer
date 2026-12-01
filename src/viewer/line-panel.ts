@@ -45,6 +45,7 @@ export interface LinePanelController {
   repositionCard(): void;
   openForStation(stationIdOrName: number | string, fallbackName?: string, pos?: [number, number]): boolean;
   linesForStation(stationIdOrName: number | string, fallbackName?: string, pos?: [number, number]): RouteLine[];
+  collapse(): void;
   handleEscape(): boolean;
   clearTransient(): void;
 }
@@ -496,7 +497,7 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
               stationFilterId = currentCard.hub.id;
               stationFilterName = currentCard.hub.name;
               filterDirty = true;
-              drawerOpen = true;
+              openDrawer();
               card = null;
               renderAll();
             },
@@ -511,7 +512,7 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
             onclick: () => {
               for (const l of currentCard.lines) pinnedLineIds.add(l.id);
               overlapMode = 'focus';
-              drawerOpen = true;
+              openDrawer();
               renderAll();
             },
           },
@@ -534,7 +535,7 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
               pinnedLineIds = new Set(currentCard.lines.map(l => l.id));
               overlapMode = 'focus';
               card = null;
-              drawerOpen = true;
+              openDrawer();
               renderAll();
             },
           },
@@ -593,6 +594,7 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
 
   function renderAll(): void {
     drawer.hidden = !drawerOpen || allLines.length === 0;
+    drawer.inert = drawer.hidden;
     searchClearBtn.hidden = !search;
     stationFilterBar.hidden = stationFilterId === null;
     if (stationFilterId !== null) {
@@ -610,15 +612,25 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
   }
 
   // ---- Event Wiring ----
+  function openDrawer(): void {
+    closePopovers();
+    drawerOpen = true;
+  }
+
+  function collapse(): void {
+    if (!drawerOpen) return;
+    drawerOpen = false;
+    renderAll();
+  }
+
   toggleBtn.onclick = () => {
     if (!allLines.length) return;
-    closePopovers();
-    drawerOpen = !drawerOpen;
+    if (drawerOpen) return collapse();
+    openDrawer();
     renderAll();
   };
   closeDrawerBtn.onclick = () => {
-    drawerOpen = false;
-    renderAll();
+    collapse();
   };
   searchInput.oninput = () => {
     search = searchInput.value;
@@ -786,16 +798,17 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
     openForStation(stationIdOrName: number | string, fallbackName?: string, pos?: [number, number]): boolean {
       const match = findStationMatch(stationIdOrName, fallbackName, pos);
       if (!match) return false;
-      closePopovers();
       stationFilterId = match.stop.id;
       stationFilterName = match.stop.name || unnamedStop();
       filterDirty = true;
-      drawerOpen = true;
+      openDrawer();
       renderAll();
       return true;
     },
 
     linesForStation,
+
+    collapse,
 
     handleEscape(): boolean {
       if (card) {
