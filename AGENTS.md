@@ -50,7 +50,7 @@ Keep the namespace in construction and model IDs when reading modded saves. Use 
 - Local Docker setup: `docker compose up -d --build` (app on 127.0.0.1:8080, data in `./data`), with `deploy/Caddyfile` in front for HTTPS.
 
 ## Env vars
-`PORT`, `HOST`, `DATA_DIR`, `MAX_UPLOAD_MB` (64), `TRUST_PROXY=1` (behind a reverse proxy), `ADMIN_TOKEN` (a Bearer token that can unlist or delete any map), `PUBLISH_PER_HOUR` (20 per IP), `VOTES_PER_HOUR` (300 per IP).
+`PORT`, `HOST`, `DATA_DIR`, `MAX_UPLOAD_MB` (64), `TRUST_PROXY=1` (behind a reverse proxy), `ADMIN_TOKEN` (a Bearer token that can unlist or delete any map), `PUBLISH_PER_HOUR` (120 site-wide), `VOTES_PER_HOUR` (1800 site-wide).
 
 Set `ENGLISH_HOSTS` on the built server to a comma-separated list of English hostnames without ports. All other hosts default to Simplified Chinese. The header language selector overrides the default for the current host using the tf3_lang cookie. The reverse proxy should preserve the public `Host` header. Both languages use the same build, map IDs and database. Owner tokens stay in the browser storage of the origin used to publish.
 

@@ -265,13 +265,12 @@ export function createMemoryRateLimiter() {
   timer.unref();
 
   return {
-    allow(kind, ip, perHour) {
-      const key = kind + ':' + ip;
+    allow(kind, perHour) {
       const now = Date.now();
-      let bucket = buckets.get(key);
+      let bucket = buckets.get(kind);
       if (!bucket || now - bucket.start > 3600_000) {
         bucket = { start: now, n: 0 };
-        buckets.set(key, bucket);
+        buckets.set(kind, bucket);
       }
       return ++bucket.n <= perHour;
     },
@@ -406,8 +405,8 @@ export function createNodeServer(options = {}) {
     assets,
     maxUploadBytes: options.maxUploadBytes ?? 64 * 1048576,
     maxInflatedBytes: options.maxInflatedBytes ?? 256 * 1048576,
-    publishPerHour: options.publishPerHour ?? 20,
-    votesPerHour: options.votesPerHour ?? 300,
+    publishPerHour: options.publishPerHour,
+    votesPerHour: options.votesPerHour,
     adminToken: options.adminToken ?? '',
     defaultEnglish: Boolean(options.defaultEnglish),
     adsenseMode: options.adsenseMode,
@@ -415,24 +414,19 @@ export function createNodeServer(options = {}) {
     kofiHandle: options.kofiHandle,
     adsTxtPublisher: options.adsTxtPublisher,
     adsTxtHosts: options.adsTxtHosts,
+    siteOperator: options.siteOperator,
+    contactEmail: options.contactEmail,
     englishHosts: options.englishHosts ?? '',
     indexableHosts: options.indexableHosts ?? '*',
     trustProxy,
     generateId: options.generateId,
     now: options.now,
-    clientIp(request, meta) {
-      if (trustProxy) {
-        const forwarded = request.headers.get('x-forwarded-for');
-        if (forwarded) return forwarded.split(',')[0].trim();
-      }
-      return meta?.remoteAddress || '';
-    },
   });
 
   const server = createServer(async (req, res) => {
     try {
       const webReq = toWebRequest(req, { trustProxy, nodeEnv });
-      const response = await app.fetch(webReq, { remoteAddress: req.socket.remoteAddress || '' });
+      const response = await app.fetch(webReq);
       await writeWebResponse(req, res, response);
     } catch (err) {
       console.error(err);

@@ -1,3 +1,4 @@
+import { renderSiteContact } from './src/i18n/site-contact.ts';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { siteLanguageResolver } from './src/i18n/request-language.ts';
@@ -34,7 +35,7 @@ export default defineConfig({
           const template = await readFile(resolve(server.config.root, 'index.html'), 'utf8');
           const english = englishRequest(req);
           const shell = renderKofiLink(english ? englishShell(template) : template, process.env.KOFI_ENABLED === '1', english, process.env.KOFI_HANDLE);
-          const html = await server.transformIndexHtml('/index.html', shell, req.originalUrl);
+          const html = await server.transformIndexHtml('/index.html', renderSiteContact(shell, process.env.SITE_OPERATOR, process.env.SITE_CONTACT_EMAIL), req.originalUrl);
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
           res.setHeader('Cache-Control', 'no-store');
           res.end(html);

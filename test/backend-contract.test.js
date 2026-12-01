@@ -107,6 +107,32 @@ function defineContractSuite(name, createRuntime) {
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     });
 
+    test('publishing and voting have independent site-wide limits regardless of IP headers', async () => {
+      const isolated = await createRuntime({ publishPerHour: 1, votesPerHour: 1, trustProxy: true });
+      const network = ip => ({ 'cf-connecting-ip': ip, 'x-forwarded-for': ip });
+      try {
+        const created = await makePublishRequest(isolated.base, fakeMap(), { title: 'First map' }, {
+          headers: network('192.0.2.1'),
+        });
+        assert.equal(created.status, 201);
+        const { id } = await created.json();
+        const second = await makePublishRequest(isolated.base, fakeMap(), { title: 'Second map' }, {
+          headers: network('192.0.2.2'),
+        });
+        assert.equal(second.status, 429);
+        const vote = ip => fetch(isolated.base + '/api/maps/' + id + '/vote', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...network(ip) },
+          body: JSON.stringify({ value: 1 }),
+        });
+        assert.equal((await vote('192.0.2.3')).status, 200);
+        assert.equal((await vote('192.0.2.4')).status, 429);
+        if (isolated.readRateKeys) assert.deepEqual(await isolated.readRateKeys(), ['publish', 'vote']);
+      } finally {
+        await isolated.close();
+      }
+    });
+
     test('healthz, publish validation, round-trip, and permissions (owner + admin)', async () => {
       const hz = await fetch(rt.base + '/healthz');
       assert.equal(hz.status, 200);
@@ -482,7 +508,7 @@ function defineContractSuite(name, createRuntime) {
 }
 
 // ---- 1. Node runtime harness ----
-defineContractSuite('Node SQLite + disk', async () => {
+defineContractSuite('Node SQLite + disk', async (limits = {}) => {
   const dir = await mkdtemp(join(tmpdir(), 'tf3-contract-node-'));
   const server = createNodeServer({
     rootDir: ROOT,
@@ -492,6 +518,7 @@ defineContractSuite('Node SQLite + disk', async () => {
     maxInflatedBytes: 32 * 1048576,
     englishHosts: 'localhost',
     indexableHosts: '*',
+    ...limits,
   });
   await new Promise(ok => server.listen(0, '127.0.0.1', ok));
   const base = 'http://127.0.0.1:' + server.address().port;
@@ -825,7 +852,7 @@ async function initD1(d1) {
   }
 }
 
-defineContractSuite('Cloudflare workerd + D1 + R2 + Static Assets', async () => {
+defineContractSuite('Cloudflare workerd + D1 + R2 + Static Assets', async (limits = {}) => {
   const mf = new Miniflare(toMiniflareOpts({
     modules: true,
     scriptPath: builtWorker,
@@ -852,6 +879,8 @@ defineContractSuite('Cloudflare workerd + D1 + R2 + Static Assets', async () => 
       ADMIN_TOKEN,
       INDEXABLE_HOSTS: '*',
       DEFAULT_LANGUAGE: 'en',
+      PUBLISH_PER_HOUR: String(limits.publishPerHour ?? ''),
+      VOTES_PER_HOUR: String(limits.votesPerHour ?? ''),
     },
   }));
   const url = await mf.ready;
@@ -885,6 +914,10 @@ defineContractSuite('Cloudflare workerd + D1 + R2 + Static Assets', async () => 
     },
     async readTraffic() {
       return (await d1.prepare('SELECT day, map_id, visitors, views FROM traffic_daily').all()).results;
+    },
+    async readRateKeys() {
+      const { results } = await d1.prepare('SELECT key FROM rate_limits ORDER BY key').all();
+      return results.map(row => row.key);
     },
     async close() {
       await mf.dispose();
@@ -1115,8 +1148,12 @@ describe('Cloudflare workerd partial failures, cron GC, preview noindex & ads.tx
       assert.ok(await d1.prepare('SELECT id FROM removed_maps WHERE id = ?').bind('WFault0003').first(), 'queued in removed_maps');
       assert.ok(await r2.head('maps/WFault0003.tf3map'), 'R2 object still present before cron');
 
+      const expiredKey = 'publish:' + sha256('192.0.2.5');
+      await d1.prepare('INSERT INTO rate_limits VALUES (?, 1, ?)').bind(expiredKey, Date.now() - 1000).run();
       const cron = await fetch(readyUrl.origin + '/__test__/scheduled');
       assert.equal(cron.status, 200);
+      assert.equal(await d1.prepare('SELECT key FROM rate_limits WHERE key = ?').bind(expiredKey).first(), null);
+      assert.ok(await d1.prepare("SELECT key FROM rate_limits WHERE key = 'publish'").first());
       assert.equal(await r2.head('maps/WFault0003.tf3map'), null, 'cron removed R2 map object');
       assert.equal(await r2.head('maps/WFault0003.webp'), null, 'cron removed R2 thumb object');
       assert.equal(await d1.prepare('SELECT id FROM removed_maps WHERE id = ?').bind('WFault0003').first(), null, 'cron cleared removed_maps');

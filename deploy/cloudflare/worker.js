@@ -1,7 +1,7 @@
 // Thin Cloudflare Worker adapter for the shared Fetch application core.
 // Uses D1 for metadata/votes/traffic/rate-limits, R2 for map & thumbnail blobs,
 // Static Assets for bundles/artwork/HTML shells, and scheduled() for deferred R2 cleanup.
-import { createApp, sha256Hex } from '../../server/app.js';
+import { createApp } from '../../server/app.js';
 import { normalizeSort, SQL } from '../../server/sql.js';
 import { createAsyncPublisher, mapInsertStatement, PublicationQueue } from './publication.js';
 export { PublicationQueue };
@@ -128,15 +128,18 @@ export function createR2Blobs(bucket) {
   };
 }
 
+function clearExpiredRateLimits(db, now) {
+  return db.prepare('DELETE FROM rate_limits WHERE expires_at <= ?').bind(now);
+}
+
 export function createD1RateLimiter(db) {
   return {
-    async allow(kind, ip, perHour) {
+    async allow(kind, perHour) {
       const now = Date.now();
-      const key = kind + ':' + sha256Hex(ip || 'local');
       const [, usage] = await db.batch([
-        db.prepare('DELETE FROM rate_limits WHERE expires_at <= ?').bind(now),
+        clearExpiredRateLimits(db, now),
         db.prepare(`INSERT INTO rate_limits VALUES (?, 1, ?)
-          ON CONFLICT(key) DO UPDATE SET n = n + 1 RETURNING n`).bind(key, now + 3600_000),
+          ON CONFLICT(key) DO UPDATE SET n = n + 1 RETURNING n`).bind(kind, now + 3600_000),
       ]);
       return usage.results[0].n <= perHour;
     },
@@ -178,8 +181,8 @@ export function createWorkerApp(env, overrides = {}) {
     maxUploadBytes: maxUploadMb * 1048576,
     maxInflatedBytes: maxInflatedMb * 1048576,
     asyncPublisher: env.PUBLISH_QUEUE && createAsyncPublisher(env.MAPS, env.PUBLISH_QUEUE),
-    publishPerHour: Number(env.PUBLISH_PER_HOUR || 20),
-    votesPerHour: Number(env.VOTES_PER_HOUR || 300),
+    publishPerHour: env.PUBLISH_PER_HOUR ? Number(env.PUBLISH_PER_HOUR) : undefined,
+    votesPerHour: env.VOTES_PER_HOUR ? Number(env.VOTES_PER_HOUR) : undefined,
     adminToken: env.ADMIN_TOKEN || '',
     defaultEnglish,
     adsenseMode: env.ADSENSE_MODE,
@@ -187,10 +190,11 @@ export function createWorkerApp(env, overrides = {}) {
     kofiHandle: env.KOFI_HANDLE,
     adsTxtPublisher: env.ADSENSE_PUBLISHER_ID,
     adsTxtHosts: env.ADSENSE_ADS_TXT_HOSTS,
+    siteOperator: env.SITE_OPERATOR,
+    contactEmail: env.SITE_CONTACT_EMAIL,
     englishHosts: env.ENGLISH_HOSTS || '',
     indexableHosts: env.INDEXABLE_HOSTS ?? 'preview.invalid',
     trustProxy: false,
-    clientIp: request => request.headers.get('cf-connecting-ip') || 'local',
     ...overrides.appOptions,
   });
 }
@@ -210,7 +214,10 @@ export default {
     return createWorkerApp(env).fetch(request);
   },
   async scheduled(_controller, env) {
-    const tasks = [['removed map cleanup', () => cleanRemovedMaps(env)]];
+    const tasks = [
+      ['removed map cleanup', () => cleanRemovedMaps(env)],
+      ['expired rate limit cleanup', () => clearExpiredRateLimits(env.DB, Date.now()).run()],
+    ];
     if (env.PUBLISH_QUEUE) tasks.push(['publication queue wake', () => env.PUBLISH_QUEUE.getByName('map-publications').wake()]);
     const results = await Promise.allSettled(tasks.map(async ([, run]) => run()));
     for (const [i, result] of results.entries()) {

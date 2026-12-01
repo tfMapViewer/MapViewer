@@ -1395,6 +1395,13 @@ test('optional statistics require permission and stop after withdrawal', { skip:
     await page.click('.top a[href="/community"]');
     await page.waitForLoadState('networkidle');
     assert.ok(events.some(event => event.type === 'community_open'));
+    const save = minimalValidSave('private-statistics.sav');
+    const report = page.waitForRequest(req => req.url().endsWith('/api/visit') && req.postDataJSON()?.type === 'local_open');
+    await page.setInputFiles('#file', save);
+    const event = (await report).postDataJSON();
+    assert.deepEqual(Object.keys(event).sort(), ['sourceSha256', 'type', 'visitor']);
+    assert.equal(event.sourceSha256, createHash('sha256').update(save.buffer).digest('hex'));
+    await page.goto(base + '/community');
     await page.click('.site-footer a[href="/privacy"]');
     await page.click('#privacy [data-stats=deny]');
     assert.equal(await page.evaluate(() => localStorage.getItem('tf3.daily-visit')), null);

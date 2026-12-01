@@ -1,3 +1,4 @@
+import { renderSiteContact } from '../dist/node/i18n/site-contact.js';
 // Shared Web Fetch (Request -> Response) application core for both Node and Cloudflare Workers.
 // Owns all business rules: publish validation, write consistency, permissions, voting, ranking,
 // visit analytics, bilingual error localization, sharing pages, SEO, and conditional caching.
@@ -283,14 +284,13 @@ export function createApp(options) {
     maxUploadBytes = 64 * 1048576,
     maxInflatedBytes = 256 * 1048576,
     maxThumbBytes = MAX_THUMB_BYTES,
-    publishPerHour = 20,
-    votesPerHour = 300,
+    publishPerHour = 120,
+    votesPerHour = 1800,
     adminToken = '',
     defaultEnglish = false,
     englishHosts = '',
     indexableHosts = '*',
     trustProxy = false,
-    clientIp = request => request.headers.get('cf-connecting-ip') || '',
     generateId = randomMapId,
     asyncPublisher,
     now = () => Date.now(),
@@ -321,9 +321,9 @@ export function createApp(options) {
     throw new HttpError(503, '请重试发布地图');
   }
 
-  async function handlePublish(request, url, meta) {
+  async function handlePublish(request, url) {
     if (!sameOrigin(request, url)) throw new HttpError(403, '请刷新本站页面后重试');
-    if (!(await rateLimit.allow('publish', clientIp(request, meta), publishPerHour))) {
+    if (!(await rateLimit.allow('publish', publishPerHour))) {
       throw new HttpError(429, '发布太频繁，请稍后再试');
     }
     const submission = request.headers.get('x-tf3-publish-token');
@@ -435,7 +435,7 @@ export function createApp(options) {
     return new Response(null, { status: 204, headers });
   }
 
-  async function handleApi(request, url, meta) {
+  async function handleApi(request, url) {
     if (url.pathname === '/api/visit') return handleVisit(request, url);
     const publication = /^\/api\/publish\/([0-9a-f]{64})$/.exec(url.pathname);
     if (asyncPublisher && publication && request.method === 'GET') {
@@ -454,7 +454,7 @@ export function createApp(options) {
     if (parts[0] !== 'maps') throw new HttpError(404, '找不到请求的内容');
 
     if (parts.length === 1) {
-      if (method === 'POST') return handlePublish(request, url, meta);
+      if (method === 'POST') return handlePublish(request, url);
       if (method !== 'GET') throw new HttpError(405, '此操作不可用，请刷新页面后重试');
       const who = voterOf(request, url, trustProxy);
       const limit = Math.min(60, Math.max(1, Math.trunc(Number(url.searchParams.get('limit')) || 24)));
@@ -515,7 +515,7 @@ export function createApp(options) {
     if (sub === 'vote' && method === 'POST') {
       if (!sameOrigin(request, url)) throw new HttpError(403, '请刷新本站页面后重试');
       if (!row.listed) throw new HttpError(400, '这张地图未在社区展示，无法投票');
-      if (!(await rateLimit.allow('vote', clientIp(request, meta), votesPerHour))) {
+      if (!(await rateLimit.allow('vote', votesPerHour))) {
         throw new HttpError(429, '操作太频繁，请稍后再试');
       }
       const body = parseJsonObject(await readLimitedBody(request, 64 * 1024, '上传内容过大'));
@@ -529,11 +529,11 @@ export function createApp(options) {
     throw new HttpError(404, '找不到请求的内容');
   }
 
-  async function fetch(request, meta = {}) {
+  async function fetch(request) {
     const url = new URL(request.url);
     const preview = isPreviewHost ? isPreviewHost(url.hostname) : false;
     try {
-      if (url.pathname.startsWith('/api/')) return await handleApi(request, url, meta);
+      if (url.pathname.startsWith('/api/')) return await handleApi(request, url);
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         throw new HttpError(405, '此操作不可用，请刷新页面后重试');
       }
@@ -575,7 +575,7 @@ export function createApp(options) {
       }
       if (url.pathname === '/' || /^\/(m\/[^/]+|local|mine|community|privacy)$/.test(url.pathname)) {
         const english = englishRequest(request);
-        let shell = await assets.readHtmlShell(english, url);
+        let shell = renderSiteContact(await assets.readHtmlShell(english, url), options.siteOperator, options.contactEmail);
         shell = renderKofiLink(shell, options.kofiEnabled, english, options.kofiHandle);
         if (options.adsenseMode === 'preview') {
           shell = shell.replace('</head>', '<meta name="tf3-community-ad" content="preview"></head>');
