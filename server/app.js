@@ -109,6 +109,7 @@ function voterOf(request, url, trustProxy, create = false) {
 }
 
 export function publicMap(row, myVote = row.my_vote ?? 0) {
+  const { defaultCamera, ...stats } = typeof row.stats === 'string' ? JSON.parse(row.stats) : row.stats;
   return {
     id: row.id,
     title: row.title,
@@ -117,7 +118,8 @@ export function publicMap(row, myVote = row.my_vote ?? 0) {
     listed: !!row.listed,
     createdAt: row.created_at,
     bytes: row.bytes,
-    stats: typeof row.stats === 'string' ? JSON.parse(row.stats) : row.stats,
+    stats,
+    ...(defaultCamera && { defaultCamera }),
     up: row.up,
     down: row.down,
     score: row.up - row.down,
@@ -160,6 +162,17 @@ const incompleteThumb = () => new HttpError(400, '缩略图过大或不完整');
 const inflatedLimitError = limit => new HttpError(413, '解压后的地图超过 ' + Math.round(limit / 1048576) + ' MB 发布上限');
 const publishMetaLimit = 16384;
 
+function readPublicationMeta(bytes) {
+  const meta = parseJsonObject(bytes, '发布信息格式错误');
+  if (meta.defaultCamera === undefined) return meta;
+  const { cx, cy, z, angle } = meta.defaultCamera ?? {};
+  if (![cx, cy, z, angle].every(Number.isFinite) || z <= 0 || angle < 0 || angle >= 360) {
+    throw new HttpError(400, '发布信息格式错误');
+  }
+  meta.defaultCamera = { cx, cy, z, angle };
+  return meta;
+}
+
 function checkThumbnail(thumb) {
   if (!thumb.length) return null;
   const type = imageKind(thumb);
@@ -184,7 +197,7 @@ export async function validatePublication(body, maxInflatedBytes, maxThumbBytes 
   if (body.length < 8) throw incompleteUpload();
   const ml = body.readUInt32LE(0);
   if (ml > publishMetaLimit || 8 + ml > body.length) throw incompleteUpload();
-  const publishMeta = parseJsonObject(body.subarray(4, 4 + ml), '发布信息格式错误');
+  const publishMeta = readPublicationMeta(body.subarray(4, 4 + ml));
   const tl = body.readUInt32LE(4 + ml);
   const payloadOffset = 8 + ml + tl;
   if (tl > maxThumbBytes || payloadOffset > body.length) throw incompleteThumb();
@@ -216,7 +229,7 @@ export async function validatePublicationStream(body, size, maxInflatedBytes) {
     const ml = await word();
     if (ml > publishMetaLimit || 8 + ml > size) throw incompleteUpload();
     const json = await input.read(ml, incompleteUpload);
-    const publishMeta = parseJsonObject(Buffer.from(json.buffer, json.byteOffset, json.byteLength), '发布信息格式错误');
+    const publishMeta = readPublicationMeta(Buffer.from(json.buffer, json.byteOffset, json.byteLength));
     const tl = await word();
     if (tl > MAX_THUMB_BYTES || input.offset + tl > size) throw incompleteThumb();
     // Copy the small cover so a view of it cannot pin the first R2 chunk.
@@ -263,7 +276,8 @@ export function publicationRecord(publishMeta, stats, bytes, id, token, createdA
     listed: publishMeta.listed === false ? 0 : 1,
     created_at: createdAt,
     bytes,
-    stats: JSON.stringify(stats),
+    // Keep optional publication metadata in the stored JSON for existing SQLite/D1 databases.
+    stats: JSON.stringify({ ...stats, defaultCamera: publishMeta.defaultCamera }),
     up: 0,
     down: 0,
   };

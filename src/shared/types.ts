@@ -277,6 +277,13 @@ export interface ParseOptions {
   maxRawBytes?: number;
 }
 
+export interface MapCamera {
+  cx: number;
+  cy: number;
+  z: number;
+  angle: number;
+}
+
 export interface PublicMapRecord {
   id: string;
   title: string;
@@ -286,6 +293,7 @@ export interface PublicMapRecord {
   createdAt: number;
   bytes: number;
   stats: MapSummary;
+  defaultCamera?: MapCamera;
   up: number;
   down: number;
   score: number;

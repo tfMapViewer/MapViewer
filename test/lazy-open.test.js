@@ -601,8 +601,10 @@ test('published camera survives framing, resize and reload while default links s
       await page.setInputFiles('#file', minimalValidSave(name));
       await ready();
     };
-    const publish = async () => {
+    const publish = async (cover = 'whole') => {
       await page.click('#publish summary');
+      await page.selectOption('#publish-form [name=coverSource]', cover);
+      assert.equal(await page.isChecked('#publish-form [name=defaultCamera]'), false);
       await page.click('#publish-form button[type=submit]');
       await page.waitForURL(url => url.pathname.startsWith('/m/'));
     };
@@ -630,7 +632,7 @@ test('published camera survives framing, resize and reload while default links s
     await page.click('#fit');
     const chosen = await camera();
     assert.equal(chosen[3], 37);
-    await publish();
+    await publish('view');
     assert.deepEqual(hashCamera(), chosen);
     assert.equal(await page.evaluate(() => window.cameraWrites.length), 1);
 
@@ -649,6 +651,8 @@ test('published camera survives framing, resize and reload while default links s
     await page.reload();
     await ready();
     assert.deepEqual(await camera(), resized);
+    await page.goto(page.url().split('#')[0]);
+    await page.waitForFunction(() => window.__tf3Viewer.view.map && window.__tf3Viewer.view.framing === 'initial');
 
     // Navigate through the SPA while the previous map has a pending camera write.
     await page.evaluate(url => {
@@ -664,6 +668,68 @@ test('published camera survives framing, resize and reload while default links s
     await page.waitForTimeout(160);
     assert.equal(page.url(), defaultUrl);
     assert.equal(await page.evaluate(() => window.__tf3Viewer.view.framing), 'initial');
+  } finally {
+    await page.close();
+  }
+});
+
+test('author default opens from the community and bare links, with explicit views taking priority', { skip: skipReason }, async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
+  try {
+    await page.addInitScript(() => { window.__tf3EnableBench = true; });
+    const ready = () => page.waitForFunction(() => window.__tf3Viewer?.view.map && document.querySelector('#overlay').hidden);
+    const camera = () => page.evaluate(() => {
+      const { cx, cy, z, angle } = window.__tf3Viewer.view;
+      return [cx, cy, z, angle];
+    });
+    const checkbox = page.locator('#publish-form [name=defaultCamera]');
+    const chosen = [-27.125, 19.375, 2.1875, 37.125];
+
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('author-view.sav'));
+    await ready();
+    await page.click('#publish summary');
+    await page.getByText('以发布时的视角打开地图', { exact: true }).waitFor();
+    assert.equal(await checkbox.isChecked(), false);
+    await checkbox.check();
+    await Promise.all([page.waitForEvent('load'), page.selectOption('#site-language', 'en')]);
+    await page.getByText('Open the map at the view shown when I publish', { exact: true }).waitFor();
+    assert.equal(await checkbox.isChecked(), true);
+    assert.equal(await page.inputValue('#publish-form [name=coverSource]'), 'whole');
+    await page.waitForSelector('#cover-preview:not([hidden])');
+    const cover = await page.locator('#cover-preview').getAttribute('src');
+    await page.evaluate(pose => window.__tf3Viewer.view.setCamera(...pose), chosen.slice(0, 3).concat(0));
+    assert.equal(await page.locator('#cover-preview').getAttribute('src'), cover);
+    await page.evaluate(pose => window.__tf3Viewer.view.setCamera(...pose), chosen);
+    await page.fill('#publish-form [name=title]', 'Author opening view');
+    await page.click('#publish-form button[type=submit]');
+    await page.waitForURL('**/m/*');
+    const bare = page.url();
+    assert.equal(new URL(bare).hash, '');
+    assert.deepEqual(await camera(), chosen);
+    await page.uncheck('#share-camera');
+    assert.equal(await page.inputValue('#share-url'), bare);
+
+    await page.getByRole('link', { name: 'Community maps', exact: true }).click();
+    await page.getByRole('link', { name: 'Author opening view', exact: true }).click();
+    await ready();
+    assert.equal(page.url(), bare);
+    assert.deepEqual(await camera(), chosen);
+
+    await page.setViewportSize({ width: 390, height: 840 });
+    await page.reload();
+    await ready();
+    assert.equal(page.url(), bare);
+    assert.deepEqual(await camera(), chosen);
+    await Promise.all([page.waitForEvent('load'), page.selectOption('#site-language', 'zh-CN')]);
+    await ready();
+    assert.equal(page.url(), bare);
+    assert.deepEqual(await camera(), chosen);
+
+    const explicit = [3, -7, 1.5, 90];
+    await page.goto(bare + '#@' + explicit.join(','));
+    await ready();
+    assert.deepEqual(await camera(), explicit);
   } finally {
     await page.close();
   }
@@ -1187,7 +1253,7 @@ for (const recovery of ['direct', 'mine', 'retransmit']) {
   const title = {
     direct: 'clicking Publish after losing an accepted response recovers the original map',
     mine: 'returning from My maps after recovery opens the original share without publishing twice',
-    retransmit: 'an interrupted upload checks visibility changes and retransmits unchanged bytes',
+    retransmit: 'an interrupted upload checks opening-view changes and retransmits unchanged bytes',
   }[recovery];
   test(title, { skip: skipReason }, async () => {
     const context = await browser.newContext();
@@ -1225,29 +1291,44 @@ for (const recovery of ['direct', 'mine', 'retransmit']) {
     });
     try {
       const page = await context.newPage();
+      await page.addInitScript(() => { window.__tf3EnableBench = true; });
       await page.goto(base + '/');
       await page.setInputFiles('#file', minimalValidSave('interrupted-publish.sav'));
       await page.waitForSelector('#publish:not([hidden])');
+      const chosen = { cx: -15.25, cy: 30.75, z: 1.5, angle: 0 };
+      await page.evaluate(({ cx, cy, z, angle }) => window.__tf3Viewer.view.setCamera(cx, cy, z, angle), chosen);
       await page.click('#publish summary');
       await page.fill('#publish-form [name=title]', '单次发布');
+      const defaultCamera = page.locator('#publish-form [name=defaultCamera]');
+      await defaultCamera.check();
       await page.click('#publish-form button[type=submit]');
       await page.locator('#publish-note').getByText('连接中断', { exact: false }).waitFor();
+      if (accepted) {
+        await defaultCamera.uncheck();
+        await page.evaluate(() => window.__tf3Viewer.view.setCamera(0, 0, 1, 0));
+      }
       if (recovery === 'mine') {
         await page.getByRole('link', { name: '我的发布' }).click();
         await page.locator(`#mine-list a[href="/m/${map.id}"]`).first().waitFor();
         await page.locator('#resume-local').click();
       }
       if (!accepted) {
-        const listing = page.locator('#publish-form [name=listed]');
-        await listing.uncheck();
+        await defaultCamera.uncheck();
         await page.click('#publish-form button[type=submit]');
         await page.locator('#publish-note').getByText('上次上传结果还未确认', { exact: false }).waitFor();
         assert.equal(posts, 1);
-        await listing.check();
+        await defaultCamera.check();
       }
       if (recovery !== 'mine') await page.click('#publish-form button[type=submit]');
       await page.waitForURL('**/m/*');
       assert.equal(new URL(page.url()).pathname, '/m/' + map.id);
+      assert.equal(new URL(page.url()).hash, '');
+      assert.deepEqual(map.defaultCamera, chosen);
+      await page.waitForFunction(() => window.__tf3Viewer.view.map && document.querySelector('#overlay').hidden);
+      assert.deepEqual(await page.evaluate(() => {
+        const { cx, cy, z, angle } = window.__tf3Viewer.view;
+        return { cx, cy, z, angle };
+      }), chosen);
       assert.equal(posts, accepted ? 1 : 2);
       assert.equal(polls, accepted ? 1 : 3);
       assert.equal(await page.evaluate(id => localStorage.getItem('tf3.publish.' + id), job), null);

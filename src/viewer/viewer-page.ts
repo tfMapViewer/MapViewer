@@ -35,6 +35,7 @@ import { MapView, facilityKind, normalizeAngle, wholeMapSize } from './map-view.
 import type { MapFraming, MapPoint, MarkerDisplayMode } from './map-view.ts';
 import { decodeMap, encodeMap, summarize, PAYLOAD_FORMAT } from '../shared/mapdata.ts';
 import type {
+  MapCamera,
   MapData,
   MapSnapshot,
   PublicMapRecord,
@@ -90,6 +91,7 @@ interface LocalDraftState {
   title: string;
   author: string;
   listed: boolean;
+  useDefaultCamera?: boolean;
   coverSource: string;
   controls?: Record<string, string | boolean>;
   panel?: string;
@@ -141,6 +143,7 @@ interface LocalSession {
 export function createViewerController(host: ViewerHost): ViewerController {
   const layerBox = (k: string): HTMLInputElement => $<HTMLInputElement>('input[data-layer=' + k + ']');
   let sharedMapId: string | null = null;
+  let sharedDefaultCamera: MapCamera | undefined;
   let cameraTimer: ReturnType<typeof setTimeout> | undefined;
   let infoTimer: ReturnType<typeof setTimeout> | undefined;
   const markerModes: Record<string, MarkerDisplayMode> = {};
@@ -425,7 +428,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
   infraMenu.addEventListener('toggle', () => { void updateInfraMenu(); });
   infraMenu.addEventListener('input', () => { void updateInfraMenu(); });
 
-  function showMap(map: MapData): void {
+  function showMap(map: MapData, defaultCamera?: MapCamera): void {
     view.setMap(map);
     linePanel?.setRoutes(map.routes);
     syncControlMetrics();
@@ -437,7 +440,10 @@ export function createViewerController(host: ViewerHost): ViewerController {
       (layerBox(layer).closest('label') as HTMLElement).hidden = !hasIsland;
     }
     const at = location.hash.match(/^#@(-?[\d.]+),(-?[\d.]+),([\d.]+)(?:,(-?\d+(?:\.\d+)?))?$/);
-    if (at) view.setCamera(+at[1], +at[2], +at[3], Number(at[4] || 0));
+    const linkedCamera = at && { cx: +at[1], cy: +at[2], z: +at[3], angle: Number(at[4] || 0) };
+    const camera = linkedCamera && linkedCamera.z > 0 && Object.values(linkedCamera).every(Number.isFinite)
+      ? linkedCamera : defaultCamera;
+    if (camera) view.setCamera(camera.cx, camera.cy, camera.z, camera.angle);
     updatePlaceMenus('');
     const info = $('#info');
     info.textContent = ui('点选城市、设施或水域可查看信息，放大可看建筑细节', 'Select a city, facility, or body of water for details. Zoom in to see buildings.');
@@ -506,6 +512,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
   const publishTitle = publishForm.elements.namedItem('title') as HTMLInputElement;
   const publishAuthor = publishForm.elements.namedItem('author') as HTMLInputElement;
   const publishListed = publishForm.elements.namedItem('listed') as HTMLInputElement;
+  const publishDefaultCamera = publishForm.elements.namedItem('defaultCamera') as HTMLInputElement;
   const coverSource = publishForm.elements.namedItem('coverSource') as HTMLSelectElement;
   const publishButton = publishForm.querySelector('[type=submit]') as HTMLButtonElement;
   const coverFileInput = $<HTMLInputElement>('#cover-file');
@@ -690,6 +697,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       title: publishTitle.value,
       author: publishAuthor.value,
       listed: publishListed.checked,
+      useDefaultCamera: publishDefaultCamera.checked,
       coverSource: coverSource.value,
     };
     local.draft = state;
@@ -778,7 +786,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       : [];
   }
 
-  function openRecoveredPublication(previewId: string, mapId: string, camera = ''): void {
+  function openRecoveredPublication(previewId: string, mapId: string): void {
     if (local?.id === previewId) {
       activeLoad?.cancel();
       activeLoad = null;
@@ -787,7 +795,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
       if (pendingPublications === 0) window.removeEventListener('beforeunload', warnBeforeUnload);
     }
     try { sessionStorage.removeItem('tf3.view.' + previewId); } catch {}
-    host.navigate('/m/' + mapId + camera, true);
+    host.navigate('/m/' + mapId, true);
   }
 
   function renderLocal(): void {
@@ -847,6 +855,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
         publishTitle.value = state.title;
         publishAuthor.value = state.author;
         publishListed.checked = state.listed;
+        publishDefaultCamera.checked = state.useDefaultCamera ?? false;
         coverSource.value = state.coverSource === 'view' || state.coverSource === 'upload'
           ? state.coverSource : 'whole';
         restoreControls(state.controls);
@@ -955,16 +964,18 @@ export function createViewerController(host: ViewerHost): ViewerController {
     if (btn.disabled || current?.publishing || !current?.map || !readyCover || !validTitle(publishTitle)) return;
     const existing = mine.all().find(map => map.previewId === current.id);
     if (existing) {
-      openRecoveredPublication(current.id, existing.id, selectedCameraHash());
+      openRecoveredPublication(current.id, existing.id);
       return;
     }
     const thumb = readyCover;
     const sourceName = current.name, authorName = publishAuthor.value;
+    const { cx, cy, z, angle } = view;
     const meta = new TextEncoder().encode(JSON.stringify({
       title: publishTitle.value.trim(),
       author: authorName,
       listed: publishListed.checked,
       sourceName,
+      defaultCamera: publishDefaultCamera.checked ? { cx, cy, z, angle } : undefined,
     }));
     const note = (text: string) => { if (local === current) $('#publish-note').textContent = text; };
     let publishedOk = false;
@@ -972,7 +983,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     current.publishing = true;
     pendingPublications++;
     window.addEventListener('beforeunload', warnBeforeUnload);
-    btn.disabled = coverSource.disabled = coverFileInput.disabled = true;
+    btn.disabled = coverSource.disabled = coverFileInput.disabled = publishDefaultCamera.disabled = true;
     try {
       const pending = pendingPublicationFor(current.id);
       const onState = (state: 'queued' | 'running') => {
@@ -1017,8 +1028,11 @@ export function createViewerController(host: ViewerHost): ViewerController {
       if (local === current && location.pathname === '/local') {
         publishDetails.open = false;
         publishDetails.hidden = true;
+        const camera = m.defaultCamera;
+        sharedDefaultCamera = camera;
+        history.replaceState(null, '', '/m/' + m.id + (camera ? '' : selectedCameraHash()));
+        if (camera) view.setCamera(camera.cx, camera.cy, camera.z, camera.angle);
         sharedMapId = m.id;
-        history.replaceState(null, '', '/m/' + m.id + selectedCameraHash());
         renderSharedHeader(m, true);
         pageVisit(location.pathname);
         viewedMap(m.id);
@@ -1036,7 +1050,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     } finally {
       current.publishing = false;
       if (uploading) pendingPublications--;
-      coverSource.disabled = coverFileInput.disabled = !!local?.publishing;
+      coverSource.disabled = coverFileInput.disabled = publishDefaultCamera.disabled = !!local?.publishing;
       btn.disabled = !readyCover || !!local?.publishing;
       if (pendingPublications === 0) {
         if (!local || local.saved || local.published) window.removeEventListener('beforeunload', warnBeforeUnload);
@@ -1078,7 +1092,10 @@ export function createViewerController(host: ViewerHost): ViewerController {
 
   function updateViewLink(): void {
     if (!view.map || !sharedMapId || location.pathname !== '/m/' + sharedMapId) return;
-    const hash = selectedCameraHash();
+    const camera = sharedDefaultCamera;
+    const atDefault = !location.hash && camera && camera.cx === view.cx && camera.cy === view.cy
+      && camera.z === view.z && camera.angle === view.angle;
+    const hash = atDefault ? '' : selectedCameraHash();
     if (location.hash !== hash) history.replaceState(history.state, '', location.pathname + location.search + hash);
     shareUrlInput.value = shareUrl();
   }
@@ -1175,8 +1192,9 @@ export function createViewerController(host: ViewerHost): ViewerController {
       const [map] = await Promise.all([decodeMap(bytes), dictionaryReady]);
       if (ticket !== host.getViewingTicket()) return;
       overlay();
+      sharedDefaultCamera = m.defaultCamera;
+      showMap(map, sharedDefaultCamera);
       sharedMapId = id;
-      showMap(map);
       const reloadState = consumeSharedReloadState(id);
       if (reloadState) {
         restoreControls(reloadState.controls);
@@ -1207,6 +1225,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
     renderShared,
     onRouteChange(path: string) {
       sharedMapId = null;
+      sharedDefaultCamera = undefined;
       view.stopCameraMotion();
       clearTimeout(cameraTimer);
       if (path !== '/local' && local?.remote && activeLoad) {

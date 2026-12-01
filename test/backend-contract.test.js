@@ -186,11 +186,19 @@ function defineContractSuite(name, createRuntime) {
       assert.equal(inflated.status, 413);
       assert.match((await inflated.json()).error, /decompressed map exceeds/i);
 
+      const defaultCamera = { cx: -27.125, cy: 126.75, z: 0.625, angle: 37.5 };
+      const badCamera = await makePublishRequest(rt.base, fakeMap(), {
+        defaultCamera: { ...defaultCamera, z: 0 },
+      }, { headers: { cookie: 'tf3_lang=en' } });
+      assert.equal(badCamera.status, 400);
+      assert.deepEqual(await badCamera.json(), { error: 'Invalid map details.' });
+
       // Valid publish & decode round-trip
       const pubRes = await makePublishRequest(rt.base, fakeMap(5), {
         title: '合同测试地图',
         author: '作者甲',
         sourceName: 'contract.sav',
+        defaultCamera,
       });
       assert.equal(pubRes.status, 201);
       const created = await pubRes.json();
@@ -198,8 +206,15 @@ function defineContractSuite(name, createRuntime) {
       assert.equal(created.title, '合同测试地图');
       assert.equal(created.author, '作者甲');
       assert.equal(created.stats.rail, 5);
+      assert.deepEqual(created.defaultCamera, defaultCamera);
+      assert.equal(created.stats.defaultCamera, undefined);
       assert.equal(created.url, '/m/' + created.id);
       assert.ok(created.ownerToken);
+
+      const details = await (await fetch(`${rt.base}/api/maps/${created.id}`)).json();
+      assert.deepEqual(details.defaultCamera, defaultCamera);
+      const community = await (await fetch(rt.base + '/api/maps')).json();
+      assert.deepEqual(community.maps.find(m => m.id === created.id).defaultCamera, defaultCamera);
 
       const dataRes = await fetch(`${rt.base}/api/maps/${created.id}/data`);
       assert.equal(dataRes.status, 200);
@@ -244,6 +259,7 @@ function defineContractSuite(name, createRuntime) {
 
     test('concurrent voting, unlist race, and shared ranking (new / hot / top / legacy recommended)', async () => {
       const m1 = await (await makePublishRequest(rt.base, fakeMap(2), { title: 'Map One' })).json();
+      assert.equal(m1.defaultCamera, undefined);
       const m2 = await (await makePublishRequest(rt.base, fakeMap(3), { title: 'Map Two' })).json();
 
       // 16 concurrent votes from distinct voters: 12 upvotes + 4 downvotes -> up=12, down=4, score=8
@@ -1312,7 +1328,8 @@ test('async Cloudflare publication is private, retryable and exactly-once', asyn
     };
     const payload = await encodeMap(fakeMap(3));
     const title = 'Deferred map';
-    const body = buildPublishBody({ title, author: 'Tester', listed: true }, WEBP_1X1, payload);
+    const defaultCamera = { cx: -7.125, cy: 126.75, z: 0.875, angle: 37.125 };
+    const body = buildPublishBody({ title, author: 'Tester', listed: true, defaultCamera }, WEBP_1X1, payload);
     const token = '12'.repeat(24);
     const response = await submit(token, body);
     assert.equal(response.status, 202, await response.clone().text());
@@ -1334,11 +1351,15 @@ test('async Cloudflare publication is private, retryable and exactly-once', asyn
     assert.equal(map.title, title);
     assert.ok(map.ownerToken);
     assert.equal(map.stats.rail, 3);
+    assert.deepEqual(map.defaultCamera, defaultCamera);
+    assert.deepEqual((await (await fetch(base + '/api/maps/' + map.id)).json()).defaultCamera, defaultCamera);
     assert.deepEqual(Buffer.from(await (await fetch(base + '/api/maps/' + map.id + '/data')).arrayBuffer()), Buffer.from(payload));
     assert.deepEqual(Buffer.from(await (await fetch(base + '/api/maps/' + map.id + '/thumb')).arrayBuffer()), WEBP_1X1);
     await until(async () => !(await bucket.head('pending-publications/' + id)));
     assert.equal((await submit(token, body)).status, 202);
-    assert.equal((await (await poll(id, token)).json()).map.id, map.id);
+    const retry = (await (await poll(id, token)).json()).map;
+    assert.equal(retry.id, map.id);
+    assert.deepEqual(retry.defaultCamera, defaultCamera);
     assert.equal((await d1.prepare('SELECT count(*) AS n FROM maps').first()).n, 1);
     assert.equal((await d1.prepare('SELECT count(*) AS n FROM publish_receipts').first()).n, 1);
     assert.equal((await fetch(base + '/api/maps/' + map.id, {
