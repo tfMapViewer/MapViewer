@@ -425,7 +425,7 @@ body.dragging .drag-veil { display: grid; }
 #viewer { position: absolute; inset: 0; overflow: hidden; background: #182226; }
 #map { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
 #map:active { cursor: grabbing; }
-#viewer-controls { position: absolute; inset: 0; pointer-events: none; }
+#viewer-controls { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
 .glass { background: var(--glass); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
 .float-top, .float-bottom { position: absolute; left: var(--edge); right: var(--edge); display: flex; justify-content: space-between; gap: 10px; }
 .float-top { top: var(--edge); justify-content: flex-end; align-items: flex-start; z-index: 2; }
@@ -472,7 +472,7 @@ body.dragging .drag-veil { display: grid; }
 .info:empty { display: none; }
 .dock { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 5px; }
 .dock .btn { font-size: 12px; padding-inline: 8px; }
-#places { max-width: min(210px, 100%); font-size: 13px; }
+#places { min-width: 0; max-width: 210px; font-size: 13px; }
 .dock .panel { left: 0; bottom: calc(100% + 7px); }
 @media (prefers-reduced-motion: no-preference) {
   #line-drawer, #layer-menu .layer-panel {
@@ -1175,6 +1175,7 @@ body:has(#viewer:not([hidden])) #stats-prompt { bottom: calc(var(--edge) + 56px)
   .site-footer { font-size: 11px; line-height: 13px; }
 }
 
+main:has(#viewer:not([hidden])) .site-footer { z-index: 0; }
 @media (min-width: 761px) {
   main:has(#viewer:not([hidden])) .site-footer { bottom: calc(var(--edge) + 6px); }
 }
