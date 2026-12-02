@@ -31,8 +31,21 @@ import { climates } from './climates.ts';
 import { loadResourceLanguage } from './resource-names.ts';
 import { createLinePanel } from './line-panel.ts';
 import type { LinePanelController } from './line-panel.ts';
-import { MapView, facilityKind, normalizeAngle, wholeMapSize } from './map-view.ts';
-import type { MapFraming, MapPoint, MarkerDisplayMode } from './map-view.ts';
+import {
+  DEFAULT_ANNOTATION_MODES,
+  MapView,
+  facilityKind,
+  migrateAnnotationControls,
+  normalizeAngle,
+  wholeMapSize,
+} from './map-view.ts';
+import type {
+  AnnotationGroup,
+  AnnotationGroupMode,
+  AnnotationVisibility,
+  MapFraming,
+  MapPoint,
+} from './map-view.ts';
 import { decodeMap, encodeMap, summarize, PAYLOAD_FORMAT } from '../shared/mapdata.ts';
 import type {
   MapCamera,
@@ -146,16 +159,27 @@ export function createViewerController(host: ViewerHost): ViewerController {
   let sharedDefaultCamera: MapCamera | undefined;
   let cameraTimer: ReturnType<typeof setTimeout> | undefined;
   let infoTimer: ReturnType<typeof setTimeout> | undefined;
-  const markerModes: Record<string, MarkerDisplayMode> = {};
+  const markerModes: Record<AnnotationGroup, AnnotationGroupMode> = {
+    city: { ...DEFAULT_ANNOTATION_MODES.city },
+    industry: { ...DEFAULT_ANNOTATION_MODES.industry },
+    station: { ...DEFAULT_ANNOTATION_MODES.station },
+    other: { ...DEFAULT_ANNOTATION_MODES.other },
+  };
+  const visibilityOptions: readonly [string, AnnotationVisibility][] = [
+    [ui('始终显示', 'Always'), 'always'],
+    [ui('放大后显示', 'Zoomed in'), 'auto'],
+    [ui('始终隐藏', 'Hidden'), 'hidden'],
+  ];
 
-  for (const select of $$<HTMLSelectElement>('[data-markers]')) {
-    for (const [label, value] of [[ui('放大后显示', 'Show when zoomed in'), 'auto'], [ui('总览显示图标', 'Show icons in overview'), 'overview'], [ui('隐藏', 'Hide'), 'hidden']] as const) {
+  for (const select of $$<HTMLSelectElement>('[data-marker-group]')) {
+    const group = select.dataset.markerGroup as AnnotationGroup;
+    const part = select.dataset.markerPart as keyof AnnotationGroupMode;
+    for (const [label, value] of visibilityOptions) {
       select.add(new Option(label, value));
     }
-    const key = select.dataset.markers!;
-    markerModes[key] = select.value as MarkerDisplayMode;
+    select.value = markerModes[group][part];
     select.onchange = () => {
-      markerModes[key] = select.value as MarkerDisplayMode;
+      markerModes[group][part] = select.value as AnnotationVisibility;
       view.draw();
     };
   }
@@ -626,7 +650,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
   const SHARED_RELOAD_KEY = 'tf3.reload.shared';
   const LOCAL_RELOAD_KEY = 'tf3.reload.local';
   const viewControls = $$<HTMLInputElement | HTMLSelectElement>(
-    '[data-layer], [data-markers], #industryKind, #climate, #industry-style, #export-form select, #infra-menu [name], #share-camera',
+    '[data-layer], [data-marker-group], #industryKind, #climate, #industry-style, #export-form select, #infra-menu [name], #share-camera',
   );
   function controlKey(control: HTMLInputElement | HTMLSelectElement): string {
     return control.id || control.dataset.layer || control.name;
@@ -638,12 +662,13 @@ export function createViewerController(host: ViewerHost): ViewerController {
     ]));
   }
   function restoreControls(controls?: Record<string, string | boolean>): void {
-    if (!controls) return;
+    const resolved = migrateAnnotationControls(controls);
+    if (!resolved) return;
     for (const control of viewControls) {
       if (control.disabled && !control.closest('#marker-options')) continue;
       const key = controlKey(control);
-      if (!Object.hasOwn(controls, key)) continue;
-      const value = controls[key];
+      if (!Object.hasOwn(resolved, key)) continue;
+      const value = resolved[key];
       if (typeof value === 'boolean' && control instanceof HTMLInputElement) {
         if (control.checked === value) continue;
         control.checked = value;
@@ -654,8 +679,8 @@ export function createViewerController(host: ViewerHost): ViewerController {
       control.dispatchEvent(new Event('change', { bubbles: true }));
     }
     // Restoring #industryKind triggers its onchange which checks the industry layer; re-apply explicit industry state.
-    if (typeof controls.industry === 'boolean' && layerBox('industry').checked !== controls.industry) {
-      layerBox('industry').checked = controls.industry;
+    if (typeof resolved.industry === 'boolean' && layerBox('industry').checked !== resolved.industry) {
+      layerBox('industry').checked = resolved.industry;
       view.draw();
     }
   }

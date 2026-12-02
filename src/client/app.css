@@ -491,13 +491,16 @@ body.dragging .drag-veil { display: grid; }
     }
   }
 }
+.layer-panel { width: min(392px, 100vw - 2 * var(--edge)); }
 .layer-options { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 4px; min-width: 0; margin: 0; padding: 0 0 8px; border: 0; border-bottom: 1px solid var(--border); }
 .layer-options legend { padding: 0 0 6px; font-size: 13px; font-weight: 600; }
-.annotation-options { display: grid; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.annotation-options { display: grid; gap: 6px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
 .annotation-options > .check { color: var(--text); font-weight: 600; }
-#marker-options { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px; margin: 0; padding: 0; min-width: 0; border: 0; }
+#marker-options { display: grid; grid-template-columns: minmax(0, 1fr) repeat(2, minmax(84px, 102px)); align-items: center; gap: 5px 6px; margin: 0; padding: 0; min-width: 0; border: 0; }
 #marker-options:disabled { opacity: .55; }
-.city-options { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.marker-col-head { font-size: 11px; color: var(--muted); text-align: center; }
+.marker-group-label { font-size: 13px; color: var(--text); line-height: 1.25; }
+#marker-options select { width: 100%; font-size: 12px; padding: 4px 5px; }
 .layer-options label { display: flex; align-items: center; }
 .layer-options label:has(input:checked) { color: var(--text); }
 .layer-options label:has(input:disabled) { opacity: .55; }
@@ -555,6 +558,9 @@ body.dragging .drag-veil { display: grid; }
   .top:has(#viewer-heading:not([hidden])) { column-gap: 6px; }
   .top:has(#viewer-heading:not([hidden])) .top-actions { gap: 4px; }
   .top:has(#viewer-heading:not([hidden])) #open-file { min-width: 0; white-space: normal; line-height: 1.15; }
+  #marker-options { grid-template-columns: minmax(76px, 1fr) repeat(2, minmax(80px, 94px)); gap: 5px 4px; }
+  .marker-group-label { font-size: 12px; }
+  #marker-options select { padding: 4px; }
 }
 
 .color-key { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; }

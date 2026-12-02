@@ -94,8 +94,22 @@ import type {
 } from '../shared/types.ts';
 import type { LandmarkDefinition, LandmarkPlan, ResourceDictionary } from './types.ts';
 
-export type MarkerDisplayMode = 'auto' | 'overview' | 'hidden';
+export type AnnotationVisibility = 'always' | 'auto' | 'hidden';
+export type AnnotationGroup = 'city' | 'industry' | 'station' | 'other';
+export interface AnnotationGroupMode {
+  icon: AnnotationVisibility;
+  name: AnnotationVisibility;
+}
+export type MarkerDisplayMode = AnnotationVisibility | 'overview';
+export type MarkerModeValue = AnnotationGroupMode | MarkerDisplayMode;
 export type MapFraming = 'initial' | 'cover' | 'contain';
+
+export const DEFAULT_ANNOTATION_MODES: Record<AnnotationGroup, AnnotationGroupMode> = {
+  city: { icon: 'always', name: 'always' },
+  industry: { icon: 'auto', name: 'auto' },
+  station: { icon: 'auto', name: 'auto' },
+  other: { icon: 'auto', name: 'auto' },
+};
 export type { CorridorArc, LineOverlapMode, StationHub } from './line-layout.ts';
 
 export type LinePickResult =
@@ -162,7 +176,7 @@ export interface MapPoint {
 
 export interface MapViewOptions {
   isEnabled: (layer: string) => boolean;
-  markerModes: Record<string, MarkerDisplayMode>;
+  markerModes: Record<string, MarkerModeValue>;
   industryFilter: () => string;
   onInfo: (point: MapPoint | null) => void;
   onLinePick?: (hit: LinePickResult) => void;
@@ -524,31 +538,100 @@ export function wholeMapSize(terrain: TerrainBounds, metresPerPixel: number, ang
   return { width: Math.ceil(size.width / metresPerPixel), height: Math.ceil(size.height / metresPerPixel) };
 }
 
+function isAnnotationVisibility(value: unknown): value is AnnotationVisibility {
+  return value === 'always' || value === 'auto' || value === 'hidden';
+}
+
+function legacyStringMode(value: unknown): AnnotationGroupMode | null {
+  if (value === 'always') return { icon: 'always', name: 'always' };
+  if (value === 'overview') return { icon: 'always', name: 'auto' };
+  if (value === 'auto') return { icon: 'auto', name: 'auto' };
+  if (value === 'hidden') return { icon: 'hidden', name: 'hidden' };
+  return null;
+}
+
+export function migrateAnnotationControls(
+  controls?: Record<string, string | boolean>,
+): Record<string, string | boolean> | undefined {
+  if (!controls) return controls;
+  const migrated: Record<string, string | boolean> = { ...controls };
+  if (!Object.hasOwn(migrated, 'city-icon') && typeof controls.city === 'boolean') {
+    migrated['city-icon'] = controls.city ? 'always' : 'hidden';
+  }
+  if (!Object.hasOwn(migrated, 'city-name') && typeof controls.cityNames === 'boolean') {
+    migrated['city-name'] = controls.cityNames ? 'always' : 'hidden';
+  }
+  for (const group of ['industry', 'station', 'other'] as const) {
+    const legacy = legacyStringMode(controls[`${group}-markers`]);
+    if (!legacy) continue;
+    if (!Object.hasOwn(migrated, `${group}-icon`)) migrated[`${group}-icon`] = legacy.icon;
+    if (!Object.hasOwn(migrated, `${group}-name`)) migrated[`${group}-name`] = legacy.name;
+  }
+  return migrated;
+}
+
+function resolveAnnotationGroupMode(
+  v: Pick<MapView, 'markerModes' | 'isEnabled'>,
+  group: AnnotationGroup,
+): AnnotationGroupMode {
+  const defaults = DEFAULT_ANNOTATION_MODES[group];
+  const raw = v.markerModes[group];
+  if (raw && typeof raw === 'object') {
+    return {
+      icon: isAnnotationVisibility(raw.icon) ? raw.icon : defaults.icon,
+      name: isAnnotationVisibility(raw.name) ? raw.name : defaults.name,
+    };
+  }
+  const legacy = legacyStringMode(raw);
+  if (legacy) return legacy;
+  if (group === 'city') {
+    return {
+      icon: v.isEnabled('city') === false ? 'hidden' : defaults.icon,
+      name: v.isEnabled('cityNames') === false ? 'hidden' : defaults.name,
+    };
+  }
+  return defaults;
+}
+
 // Zoom is measured in CSS pixels per metre. Use the opening crop as the overview
 // reference so a small map on a wide screen also starts with just city annotations.
 export function markerStyles(
   v: Pick<MapView, 'z' | 'openingZoom' | 'markerModes' | 'isEnabled' | 'industryFilter'>,
   labels = true,
 ): MarkerStylesResult {
+  const zero: MarkerStyleGroup = { icon: 0, name: 0 };
+  if (v.isEnabled('annotations') === false) {
+    return { city: zero, industry: zero, station: zero, infra: zero, landmark: zero, other: zero };
+  }
   const opening = v.openingZoom;
-  const overview = Math.min(.08, opening);
-  const icons = fadeBetween(v.z, .44 * overview, .56 * overview);
-  const names = labels ? fadeBetween(v.z, .75 * overview, overview) : 0;
   const detail = fadeBetween(v.z, Math.max(.1, opening * 1.25), Math.max(.14, opening * 1.75));
-  function facility(group: string, layer: string): MarkerStyleGroup {
-    const mode = v.markerModes[group] || 'auto';
-    if (!labels || !v.isEnabled(layer) || mode === 'hidden') return { icon: 0, name: 0 };
-    const icon = mode === 'overview' ? icons : detail;
-    const nameZoom = group === 'industry' ? .13 : FACILITY_LABEL_ZOOM;
-    return { icon, name: v.z >= nameZoom || (group === 'industry' && v.industryFilter()) ? Math.min(names, icon) : 0 };
+  function resolveIcon(mode: AnnotationVisibility): number {
+    if (mode === 'hidden') return 0;
+    if (mode === 'always') return 1;
+    return detail;
+  }
+  function resolveName(group: AnnotationGroup, mode: AnnotationVisibility): number {
+    if (!labels || mode === 'hidden') return 0;
+    if (mode === 'always') return 1;
+    if (group === 'city') return detail;
+    if (group === 'industry') return v.z >= .13 || v.industryFilter() ? detail : 0;
+    return v.z >= FACILITY_LABEL_ZOOM ? detail : 0;
+  }
+  function forGroup(group: AnnotationGroup, layer?: string): MarkerStyleGroup {
+    if (layer && !v.isEnabled(layer)) return zero;
+    const { icon, name } = resolveAnnotationGroupMode(v, group);
+    return {
+      icon: resolveIcon(icon),
+      name: resolveName(group, name),
+    };
   }
   return {
-    city: { icon: v.isEnabled('city') ? icons : 0, name: v.isEnabled('cityNames') ? names : 0 },
-    industry: facility('industry', 'industry'),
-    station: facility('station', 'fac'),
-    infra: facility('other', 'infra'),
-    landmark: facility('other', 'landmarks'),
-    other: facility('other', 'fac'),
+    city: forGroup('city'),
+    industry: forGroup('industry', 'industry'),
+    station: forGroup('station', 'fac'),
+    infra: forGroup('other', 'infra'),
+    landmark: forGroup('other', 'landmarks'),
+    other: forGroup('other', 'fac'),
   };
 }
 
@@ -562,7 +645,7 @@ export class MapView {
   onCameraChange: (reason?: 'animation' | 'resize') => void;
   isEnabled: (layer: string) => boolean;
   industryFilter: () => string;
-  markerModes: Record<string, MarkerDisplayMode>;
+  markerModes: Record<string, MarkerModeValue>;
   map: MapData | null = null;
   points: MapPoint[] = [];
   industries: MapPoint[] = [];
@@ -1832,7 +1915,7 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
       v.iconHits.push({ x, y, p });
     }
     if (style.name && y >= 18) { // Leave room above the anchor for a complete label.
-      let offset = icon ? size / 2 + 2 : p.city && !style.icon ? 0 : 5;
+      let offset = icon ? size / 2 + 2 : badge ? 5 : 0;
       if (p.shape && p.axes) {
         offset = z * footprintRight(p.axes, p.shape.bounds, v) + 3;
       }

@@ -1054,7 +1054,8 @@ test('switching language on community preserves Resume local preview and its dra
     await page.waitForSelector('#publish:not([hidden])');
     assert.equal(await page.textContent('#v-title'), 'resume-draft.sav');
     assert.equal(await page.isChecked('input[data-layer=annotations]'), false);
-    assert.equal(await page.isDisabled('input[data-layer=city]'), true);
+    assert.equal(await page.isDisabled('#city-icon'), true);
+    assert.equal(await page.isDisabled('#city-name'), true);
     const cam = await page.evaluate(() => {
       const { cx, cy, z, angle } = window.__tf3Viewer.view;
       return [Number(cx.toFixed(1)), Number(cy.toFixed(1)), Number(z.toFixed(2)), angle];
@@ -1101,7 +1102,8 @@ test('switching language preserves viewer layers, filters, open panel, uploaded 
     await page.waitForSelector('#cover-preview:not([hidden])');
     assert.equal(await page.locator('html').getAttribute('lang'), 'en');
     assert.equal(await page.isChecked('input[data-layer=annotations]'), false);
-    assert.equal(await page.isDisabled('input[data-layer=city]'), true);
+    assert.equal(await page.isDisabled('#city-icon'), true);
+    assert.equal(await page.isDisabled('#city-name'), true);
     assert.equal(await page.evaluate(() => document.querySelector('#marker-options').disabled), true);
     assert.equal(await page.isChecked('input[data-layer=contours]'), false);
     assert.equal(await page.inputValue('#climate'), 'tropical');
@@ -1591,3 +1593,175 @@ for (const lang of ['en', 'zh-CN']) for (const mobile of [false, true]) {
     } finally { await context.close(); }
   });
 }
+
+test('annotation visibility controls support independent icon/name modes, master toggle, map switching, legacy migration, and exports', { skip: skipReason }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => { window.__tf3EnableBench = true; });
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('annotations-a.sav'));
+    await page.waitForSelector('#publish:not([hidden])');
+
+    // Populate the loaded map with a city, industry, station, and depot so every group is exercised.
+    await page.evaluate(() => {
+      const view = window.__tf3Viewer.view;
+      const baseMap = view.map;
+      view.setMap({
+        ...baseMap,
+        cities: [{ x: 0, y: 0, name: 'TestCity', buildings: 42 }],
+        fac: [
+          { x: 0, y: -40, name: 'TestCoal', path: 'industries/coal_mine/coal_mine.con', axes: [1, 0, 0, 1], slots: [] },
+          { x: -40, y: 0, name: 'TestStation', path: 'stations/rail/passenger_station.con', axes: [1, 0, 0, 1], slots: [] },
+          { x: 0, y: 40, name: 'TestDepot', path: 'depots/rail/depot.con', axes: [1, 0, 0, 1], slots: [] },
+        ],
+      });
+      view.setCamera(0, 0, view.openingZoom, 0);
+      view.paint();
+    });
+
+    // Open layer menu and verify default values.
+    await page.click('#layer-menu summary');
+    assert.equal(await page.inputValue('#city-icon'), 'always');
+    assert.equal(await page.inputValue('#city-name'), 'always');
+    for (const id of ['#industry-icon', '#industry-name', '#station-icon', '#station-name', '#other-icon', '#other-name']) {
+      assert.equal(await page.inputValue(id), 'auto');
+    }
+
+    // At overview zoom, defaults show only city icon and city name.
+    const hitSummary = () => page.evaluate(() => ({
+      icons: window.__tf3Viewer.view.iconHits.map(h => h.p.name).sort(),
+      labels: window.__tf3Viewer.view.labelHits.map(h => h.p.name).sort(),
+    }));
+    assert.deepEqual(await hitSummary(), { icons: ['TestCity'], labels: ['TestCity'] });
+
+    // Verify independent icon-only and name-only modes across groups at overview zoom.
+    await page.selectOption('#city-icon', 'hidden');
+    await page.selectOption('#city-name', 'always');
+    await page.selectOption('#industry-icon', 'hidden');
+    await page.selectOption('#industry-name', 'always');
+    await page.selectOption('#station-icon', 'always');
+    await page.selectOption('#station-name', 'hidden');
+    await page.selectOption('#other-icon', 'always');
+    await page.selectOption('#other-name', 'hidden');
+    await page.evaluate(() => window.__tf3Viewer.view.paint());
+    assert.deepEqual(await hitSummary(), {
+      icons: ['TestDepot', 'TestStation'],
+      labels: ['TestCity', 'TestCoal'],
+    });
+
+    // Zoom in close: auto modes reveal, hidden stays hidden, always stays visible.
+    await page.selectOption('#city-icon', 'auto');
+    await page.selectOption('#city-name', 'hidden');
+    await page.selectOption('#other-icon', 'hidden');
+    await page.selectOption('#other-name', 'auto');
+    await page.evaluate(() => {
+      const view = window.__tf3Viewer.view;
+      view.setCamera(0, 0, view.openingZoom * 2, 0);
+      view.paint();
+    });
+    assert.deepEqual(await hitSummary(), {
+      icons: ['TestCity', 'TestStation'],
+      labels: ['TestCoal', 'TestDepot'],
+    });
+
+    // Zoom back out to overview: auto hides again while always remains visible.
+    await page.evaluate(() => {
+      const view = window.__tf3Viewer.view;
+      view.setCamera(0, 0, view.openingZoom, 0);
+      view.paint();
+    });
+    assert.deepEqual(await hitSummary(), {
+      icons: ['TestStation'],
+      labels: ['TestCoal'],
+    });
+
+    // Master toggle hides all annotations and restores prior selections on re-enable.
+    await page.uncheck('input[data-layer=annotations]');
+    await page.evaluate(() => window.__tf3Viewer.view.paint());
+    assert.equal(await page.isDisabled('#city-icon'), true);
+    assert.deepEqual(await hitSummary(), { icons: [], labels: [] });
+
+    // Whole-map and current-view exports succeed with master toggle off and on.
+    const exportSizes = await page.evaluate(async () => {
+      const wholeOff = await window.__tf3Viewer.view.exportImage('png', true, 16);
+      const currentOff = await window.__tf3Viewer.view.exportImage('png', false);
+      return [wholeOff.size, currentOff.size];
+    });
+    assert.ok(exportSizes[0] > 0 && exportSizes[1] > 0);
+
+    await page.check('input[data-layer=annotations]');
+    await page.evaluate(() => window.__tf3Viewer.view.paint());
+    assert.equal(await page.isDisabled('#city-icon'), false);
+    assert.equal(await page.inputValue('#city-icon'), 'auto');
+    assert.equal(await page.inputValue('#city-name'), 'hidden');
+    assert.equal(await page.inputValue('#industry-name'), 'always');
+    assert.equal(await page.inputValue('#station-icon'), 'always');
+    assert.deepEqual(await hitSummary(), {
+      icons: ['TestStation'],
+      labels: ['TestCoal'],
+    });
+
+    // Switching to another map preserves annotation preferences and resets #industryKind.
+    page.once('dialog', d => d.accept());
+    await page.setInputFiles('#file', minimalValidSave('annotations-b.sav'));
+    await page.waitForFunction(() => (
+      document.querySelector('#v-title')?.textContent?.includes('annotations-b')
+      && !document.querySelector('#publish')?.hidden
+      && Boolean(sessionStorage.getItem('tf3.view.' + history.state?.id))
+    ));
+    assert.equal(await page.inputValue('#city-icon'), 'auto');
+    assert.equal(await page.inputValue('#city-name'), 'hidden');
+    assert.equal(await page.inputValue('#industry-name'), 'always');
+    assert.equal(await page.inputValue('#station-icon'), 'always');
+    assert.equal(await page.inputValue('#industryKind'), '');
+
+    // Legacy saved controls in sessionStorage migrate cleanly on reload.
+    await page.evaluate(() => {
+      const key = 'tf3.view.' + history.state.id;
+      const saved = JSON.parse(sessionStorage.getItem(key));
+      saved.controls = {
+        annotations: true,
+        city: false,
+        cityNames: true,
+        'industry-markers': 'overview',
+        'station-markers': 'hidden',
+        'other-markers': 'auto',
+      };
+      sessionStorage.setItem(key, JSON.stringify(saved));
+    });
+    await page.reload();
+    await page.waitForSelector('#publish:not([hidden])');
+    assert.equal(await page.inputValue('#city-icon'), 'hidden');
+    assert.equal(await page.inputValue('#city-name'), 'always');
+    assert.equal(await page.inputValue('#industry-icon'), 'always');
+    assert.equal(await page.inputValue('#industry-name'), 'auto');
+    assert.equal(await page.inputValue('#station-icon'), 'hidden');
+    assert.equal(await page.inputValue('#station-name'), 'hidden');
+    assert.equal(await page.inputValue('#other-icon'), 'auto');
+    assert.equal(await page.inputValue('#other-name'), 'auto');
+
+    // Narrow mobile layout check in both Chinese and English: no horizontal overflow in layer panel.
+    for (const [origin, lang] of [[base, 'zh-CN'], [base.replace('127.0.0.1', 'localhost'), 'en']]) {
+      await page.setViewportSize({ width: 360, height: 740 });
+      await page.goto(origin);
+      await page.setInputFiles('#file', minimalValidSave('mobile-layout.sav'));
+      await page.waitForSelector('#publish:not([hidden])');
+      await page.click('#layer-menu summary');
+      const layout = await page.evaluate(() => {
+        const panel = document.querySelector('#layer-menu .layer-panel');
+        const rect = panel.getBoundingClientRect();
+        return {
+          lang: document.documentElement.lang,
+          scrollWidth: panel.scrollWidth,
+          clientWidth: panel.clientWidth,
+          right: rect.right,
+          vw: window.innerWidth,
+        };
+      });
+      assert.equal(layout.lang, lang);
+      assert.ok(layout.scrollWidth <= layout.clientWidth + 1, `${lang} panel overflow: ${layout.scrollWidth} > ${layout.clientWidth}`);
+      assert.ok(layout.right <= layout.vw + 1, `${lang} panel outside viewport: ${layout.right} > ${layout.vw}`);
+    }
+  } finally { await context.close(); }
+});

@@ -326,16 +326,21 @@
                 <div class="annotation-options">
                   <label class="check"><input type="checkbox" data-layer="annotations" checked>显示地图标注</label>
                   <fieldset id="marker-options" aria-label="选择地图标注">
-                    <div class="city-options">
-                      <label class="check"><input type="checkbox" data-layer="city" checked>城市图标</label>
-                      <label class="check"><input type="checkbox" data-layer="cityNames" checked>城市名称</label>
-                    </div>
-                    <label for="industry-markers">产业标注</label>
-                    <select id="industry-markers" data-markers="industry"></select>
-                    <label for="station-markers">车站、港口和机场标注</label>
-                    <select id="station-markers" data-markers="station"></select>
-                    <label for="other-markers">地标和其他设施标注</label>
-                    <select id="other-markers" data-markers="other"></select>
+                    <span class="marker-col-head" aria-hidden="true"></span>
+                    <span class="marker-col-head" aria-hidden="true">图标</span>
+                    <span class="marker-col-head" aria-hidden="true">名称</span>
+                    <span class="marker-group-label">城市</span>
+                    <select id="city-icon" data-marker-group="city" data-marker-part="icon" aria-label="城市图标"></select>
+                    <select id="city-name" data-marker-group="city" data-marker-part="name" aria-label="城市名称"></select>
+                    <span class="marker-group-label">产业</span>
+                    <select id="industry-icon" data-marker-group="industry" data-marker-part="icon" aria-label="产业图标"></select>
+                    <select id="industry-name" data-marker-group="industry" data-marker-part="name" aria-label="产业名称"></select>
+                    <span class="marker-group-label">车站、港口和机场</span>
+                    <select id="station-icon" data-marker-group="station" data-marker-part="icon" aria-label="车站、港口和机场图标"></select>
+                    <select id="station-name" data-marker-group="station" data-marker-part="name" aria-label="车站、港口和机场名称"></select>
+                    <span class="marker-group-label">地标和其他设施</span>
+                    <select id="other-icon" data-marker-group="other" data-marker-part="icon" aria-label="地标和其他设施图标"></select>
+                    <select id="other-name" data-marker-group="other" data-marker-part="name" aria-label="地标和其他设施名称"></select>
                   </fieldset>
                 </div>
                 <fieldset class="layer-options">
