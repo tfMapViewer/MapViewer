@@ -21,9 +21,19 @@ Open http://localhost:8091. Keep the data directory on persistent storage. It co
 - Use `ENGLISH_HOSTS` to choose English Node hostnames and `INDEXABLE_HOSTS` to allow indexing on the Cloudflare production host. Unconfigured Cloudflare hosts default to noindex.
 - Set `SITE_OPERATOR` and `SITE_CONTACT_EMAIL` for the privacy page. To enable the optional support link, set `KOFI_ENABLED=1` and `KOFI_HANDLE` to your account. Review the privacy notice for your hosting arrangement.
 
+## GitHub Actions
+
+CI runs the type check, builds both targets, and runs tests on every branch push.
+
+To release, open **Actions → Release production → Run workflow** and select `main`. GitHub builds both packages from the selected commit and reports **Deploy tf3map.top** and **Deploy tfmapviewer.top** separately. The production environment supplies SSH credentials for `tf3map.top` and Wrangler credentials for `tfmapviewer.top`.
+
+To back out a release, use `git revert` on `main` and run the same workflow. Keep the live databases, map storage, and user writes in place.
+
 ## Development
 
 Run `npm run typecheck` and `npm test`. Optional private save fixtures are supplied through `TF3_SAMPLE_NEW`, `TF3_SAMPLE_OLD` and `TF3_GAME_DIR`. Tests that require unavailable fixtures report a skip.
+
+When changing the API, database schema, or a stored data format, add tests for the affected Node and Cloudflare paths. Check that new code reads existing data, the previous version works against the upgraded database including new writes, and existing clients can still use the API.
 
 The routing kernel ships as a prebuilt WebAssembly module in `src/routing/tf3_routing.wasm`. Building the viewer does not require Cargo or access to the kernel source.
 
