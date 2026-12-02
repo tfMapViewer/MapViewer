@@ -13,7 +13,7 @@ export async function saveFromArchive(
   const signature = new Uint8Array(await file.slice(0, 2).arrayBuffer());
   if (signature[0] !== 0x50 || signature[1] !== 0x4b) return file;
   progress('正在检查存档包', null);
-  const { ZipReader, BlobReader, ERR_INVALID_CRC32 } = await import('../vendor/zip-2.25.0.min.js');
+  const { ZipReader, BlobReader, ERR_INVALID_CRC32 } = await import('@zip.js/zip.js/index-native.min.js');
   const reader = new ZipReader(new BlobReader(file), { useWebWorkers: false });
   try {
     const saves = [];

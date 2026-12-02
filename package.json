@@ -20,7 +20,9 @@
     "test": "npm run build && npm run build:cloudflare && node --test test/*.test.js"
   },
   "devDependencies": {
+    "@noble/hashes": "1.8.0",
     "@types/node": "^26.6.11",
+    "@zip.js/zip.js": "2.25.0",
     "miniflare": "5.20261123.1-beta",
     "playwright-core": "1.65.1",
     "typescript": "^7.0.2",

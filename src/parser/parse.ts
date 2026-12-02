@@ -13,7 +13,8 @@ import fzstd from '../vendor/fzstd.js';
 import { indexWrittenPages, type SavePageIndex } from './scan-index.ts';
 import { memoryStore, PAGE, StoreError } from './raw-store.ts';
 import type { RawStore } from './raw-store.ts';
-import { sha256, bytesToHex } from '../vendor/noble-sha256.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 import type {
   CityRecord,
   CrossingRecord,

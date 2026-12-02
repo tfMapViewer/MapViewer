@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fetchArchive, modSlug } from '../server/modhub.js';
 import { saveFromArchive } from '../dist/node/parser/modhub.js';
-import { BlobWriter, TextReader, ZipWriter } from '../dist/node/vendor/zip-2.25.0.min.js';
+import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js/index-native.min.js';
 
 const link = 'https://mod.io/g/transportfever3/m/ursal';
 const listing = {

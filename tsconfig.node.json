@@ -27,9 +27,7 @@
     "src/parser/routing/*.mjs",
     "src/viewer/**/*.ts",
     "src/viewer/generated/hq-layout.js",
-    "src/vendor/fzstd.js",
-    "src/vendor/noble-sha256.js",
-    "src/vendor/zip-2.25.0.min.js"
+    "src/vendor/fzstd.js"
   ],
   "exclude": [
     "**/*.d.ts",

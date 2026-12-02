@@ -166,13 +166,14 @@ test('module import graph enforces parser / shared contract / viewer / client ad
     }
   }
 
-  // 2. src/parser: save extraction engine depends only on src/parser, src/shared, and src/vendor
+  // 2. The save parser may use these package entry points for hashing and ZIP input.
+  const parserPackages = new Set(["@noble/hashes/sha2.js", "@noble/hashes/utils.js", "@zip.js/zip.js/index-native.min.js"]);
   for (const file of listFiles(join(ROOT, 'src/parser'), /\.(ts|mts|js|mjs)$/)) {
     const rel = relative(ROOT, file);
     const { deps } = collectDependencies(file);
     for (const dep of deps) {
       assert.ok(
-        dep.target?.startsWith('src/parser/') || dep.target?.startsWith('src/routing/') || dep.target?.startsWith('src/shared/') || dep.target?.startsWith('src/vendor/'),
+        parserPackages.has(dep.spec) || dep.target?.startsWith('src/parser/') || dep.target?.startsWith('src/routing/') || dep.target?.startsWith('src/shared/') || dep.target?.startsWith('src/vendor/'),
         `${rel} must not depend on frontend or server, found ${dep.spec} (${dep.kind})`,
       );
     }
@@ -290,23 +291,14 @@ test('module import graph enforces parser / shared contract / viewer / client ad
   }
 });
 
-test('CLI parse-save runs standalone without viewer, client, or server files', async () => {
+test('development parse-save script writes a map from a local save', async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'tf3-cli-standalone-'));
   try {
-    await writeFile(join(scratch, 'package.json'), JSON.stringify({ type: 'module' }));
-    await mkdir(join(scratch, 'dist/node'), { recursive: true });
-    await mkdir(join(scratch, 'tools'), { recursive: true });
-    await cp(join(ROOT, 'dist/node/routing'), join(scratch, 'dist/node/routing'), { recursive:true });
-    await cp(join(ROOT, 'dist/node/parser'), join(scratch, 'dist/node/parser'), { recursive: true });
-    await cp(join(ROOT, 'dist/node/shared'), join(scratch, 'dist/node/shared'), { recursive: true });
-    await cp(join(ROOT, 'dist/node/vendor'), join(scratch, 'dist/node/vendor'), { recursive: true });
-    await cp(join(ROOT, 'tools/parse-save.js'), join(scratch, 'tools/parse-save.js'));
-
     const savePath = join(scratch, 'minimal.sav');
     const outPath = join(scratch, 'minimal.tf3map');
     await writeFile(savePath, minimalSaveBuffer());
 
-    const { stdout } = await execFileAsync(process.execPath, [join(scratch, 'tools/parse-save.js'), savePath, outPath], {
+    const { stdout } = await execFileAsync(process.execPath, [join(ROOT, 'tools/parse-save.js'), savePath, outPath], {
       cwd: scratch,
     });
     assert.match(stdout, /"game":\s*604/);

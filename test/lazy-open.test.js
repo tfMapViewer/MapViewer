@@ -736,7 +736,7 @@ test('author default opens from the community and bare links, with explicit view
 });
 
 test('one build opens ZIP saves, exports and shares maps across both site languages', { skip: skipReason }, async t => {
-  const { BlobReader, BlobWriter, ZipWriter } = await import('../dist/node/vendor/zip-2.25.0.min.js');
+  const { BlobReader, BlobWriter, ZipWriter } = await import('@zip.js/zip.js/index-native.min.js');
   const zip = new ZipWriter(new BlobWriter(), { useWebWorkers: false });
   const save = minimalValidSave('玩家地图.sav');
   for (const name of ['another.sav', save.name]) await zip.add(name, new BlobReader(new Blob([save.buffer])));
@@ -955,7 +955,7 @@ test('switching language during a hanging publish POST defers reload until owner
 });
 
 test('switching language during ZIP member choice or active save reading keeps choices and cookie consistent', { skip: skipReason }, async () => {
-  const { BlobReader, BlobWriter, ZipWriter } = await import('../dist/node/vendor/zip-2.25.0.min.js');
+  const { BlobReader, BlobWriter, ZipWriter } = await import('@zip.js/zip.js/index-native.min.js');
   const zip = new ZipWriter(new BlobWriter(), { useWebWorkers: false });
   const save = minimalValidSave('second.sav');
   for (const name of ['first.sav', save.name]) await zip.add(name, new BlobReader(new Blob([save.buffer])));

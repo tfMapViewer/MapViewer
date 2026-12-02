@@ -1,7 +1,8 @@
 // Benchmark-only output fingerprint. Hashes every ParsedMap field (typed arrays by bytes,
 // everything else as canonical JSON, array elements one at a time to bound memory),
 // and separately hashes the v4 share payload encoded with fixed metadata.
-import { sha256, bytesToHex } from '../vendor/noble-sha256.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 import { encodeMap } from '../shared/mapdata.ts';
 import type { ParsedMap } from '../shared/types.ts';
 
