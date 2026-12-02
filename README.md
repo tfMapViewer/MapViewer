@@ -26,3 +26,5 @@ Open http://localhost:8091. Keep the data directory on persistent storage. It co
 Run `npm run typecheck` and `npm test`. Optional private save fixtures are supplied through `TF3_SAMPLE_NEW`, `TF3_SAMPLE_OLD` and `TF3_GAME_DIR`. Tests that require unavailable fixtures report a skip.
 
 The routing kernel ships as a prebuilt WebAssembly module in `src/routing/tf3_routing.wasm`. Building the viewer does not require Cargo or access to the kernel source.
+
+The project’s original source code is licensed under [CC BY-NC-SA 4.0](LICENSE).
