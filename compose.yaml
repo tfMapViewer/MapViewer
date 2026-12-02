@@ -1,0 +1,22 @@
+# docker compose up -d --build   (data persists in ./data; back it up to keep maps and votes)
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      TRUST_PROXY: "1"                     # behind Caddy: use X-Forwarded-For / -Proto
+      ADSENSE_PUBLISHER_ID: ${ADSENSE_PUBLISHER_ID:-}
+      ADSENSE_ADS_TXT_HOSTS: ${ADSENSE_ADS_TXT_HOSTS:-}
+      KOFI_HANDLE: "${KOFI_HANDLE:-}"
+      KOFI_ENABLED: "${KOFI_ENABLED:-0}"
+      SITE_OPERATOR: "${SITE_OPERATOR:-}"
+      SITE_CONTACT_EMAIL: "${SITE_CONTACT_EMAIL:-}"
+      ENGLISH_HOSTS: ${ENGLISH_HOSTS:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}        # optional: Bearer token that may unlist/delete any map
+      MAX_UPLOAD_MB: "64"
+      MODIO_API_KEY: ${MODIO_API_KEY:-}
+      MODIO_API_HOST: ${MODIO_API_HOST:-g-10640.modapi.io}
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8080:8080"              # only the reverse proxy is public

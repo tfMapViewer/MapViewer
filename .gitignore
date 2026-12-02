@@ -16,8 +16,8 @@ data/
 
 # Private routing source and local operations
 /rust/
-/compose.yaml
 /deploy/*
+!/deploy/Caddyfile
 !/deploy/cloudflare/
 /deploy/cloudflare/*
 !/deploy/cloudflare/package.js
