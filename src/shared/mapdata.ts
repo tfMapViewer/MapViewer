@@ -20,6 +20,8 @@ import type {
   NetworkEdge,
   PlotRing,
   PlotSurfaceId,
+  RoadsideStopRecord,
+  StationCatchment,
   TerrainData,
   TownBlock,
 } from './types.ts';
@@ -60,6 +62,8 @@ export interface SerializedMeta {
   instances?: ModelInstance[];
   packages?: string[];
   facilityRefs?: [number, number | null, ...true[]][];
+  stationCatchments?: [number, ...StationCatchment[]][];
+  roadsideStops?: [number, string, number, number, ...StationCatchment[]][];
   roadNodes?: number[];
   crossings?: CrossingRecord[];
   townBlocks?: TownBlock[];
@@ -166,6 +170,34 @@ export async function encodeMap(map: MapData, extra: EncodeMapExtra = {}): Promi
     if (f.entityId != null || f.baseResource) refs.push([i, f.entityId ?? null, ...(f.baseResource ? ([true] as [true]) : [])]);
   });
   if (refs.length) meta.facilityRefs = refs;
+  const catchments: [number, ...StationCatchment[]][] = [];
+  map.fac.forEach((f, i) => {
+    if (!f.catchment?.length) return;
+    const circles: StationCatchment[] = [];
+    for (const c of f.catchment) {
+      if (circles.length >= 256) break;
+      if (!Array.isArray(c) || c.length !== 3 || !c.every(Number.isFinite)) continue;
+      const rr = round(c[2]);
+      if (rr > 0 && rr <= 5000) circles.push([round(c[0]), round(c[1]), rr]);
+    }
+    if (circles.length) catchments.push([i, ...circles]);
+  });
+  if (catchments.length) meta.stationCatchments = catchments;
+  if (map.roadsideStops?.length) {
+    const stops: [number, string, number, number, ...StationCatchment[]][] = [];
+    for (const s of map.roadsideStops) {
+      if (!Number.isSafeInteger(s.id) || s.id < 0 || !Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
+      const circles: StationCatchment[] = [];
+      for (const c of s.catchment || []) {
+        if (circles.length >= 256) break;
+        if (!Array.isArray(c) || c.length !== 3 || !c.every(Number.isFinite)) continue;
+        const rr = round(c[2]);
+        if (rr > 0 && rr <= 5000) circles.push([round(c[0]), round(c[1]), rr]);
+      }
+      stops.push([s.id, s.name || '', round(s.x), round(s.y), ...circles]);
+    }
+    if (stops.length) meta.roadsideStops = stops;
+  }
   if (map.roadNodes?.length) meta.roadNodes = map.roadNodes;
   if (map.crossings?.length) meta.crossings = map.crossings;
   if (map.townBlocks?.length) meta.townBlocks = map.townBlocks;
@@ -280,6 +312,67 @@ export function checkFacilityRefs(meta: SerializedMeta) {
   return refs;
 }
 
+export function checkStationCatchments(meta: SerializedMeta): Map<number, StationCatchment[]> {
+  const out = new Map<number, StationCatchment[]>();
+  if (meta.stationCatchments === undefined) return out;
+  if (!Array.isArray(meta.stationCatchments)) throw new PayloadError('车站覆盖范围数据损坏');
+  for (const row of meta.stationCatchments) {
+    if (!Array.isArray(row) || row.length < 2 || row.length > 257) throw new PayloadError('车站覆盖范围数据损坏');
+    const [i, ...circles] = row;
+    if (!Number.isInteger(i) || i < 0 || i >= meta.fac.length || out.has(i)) throw new PayloadError('车站覆盖范围数据损坏');
+    const valid: StationCatchment[] = [];
+    for (const c of circles) {
+      if (
+        !Array.isArray(c)
+        || c.length !== 3
+        || !c.every(v => typeof v === 'number' && Number.isFinite(v))
+        || c[2] <= 0
+        || c[2] > 5000
+      ) {
+        throw new PayloadError('车站覆盖范围数据损坏');
+      }
+      valid.push([c[0], c[1], c[2]]);
+    }
+    if (valid.length) out.set(i, valid);
+  }
+  return out;
+}
+
+export function checkRoadsideStops(meta: SerializedMeta): RoadsideStopRecord[] | undefined {
+  if (meta.roadsideStops === undefined) return undefined;
+  if (!Array.isArray(meta.roadsideStops)) throw new PayloadError('路边站牌数据损坏');
+  const out: RoadsideStopRecord[] = [];
+  const seen = new Set<number>();
+  for (const row of meta.roadsideStops) {
+    if (!Array.isArray(row) || row.length < 4 || row.length > 260) throw new PayloadError('路边站牌数据损坏');
+    const [id, name, x, y, ...circles] = row;
+    if (
+      !Number.isSafeInteger(id) || id < 0 || seen.has(id)
+      || typeof name !== 'string'
+      || typeof x !== 'number' || !Number.isFinite(x)
+      || typeof y !== 'number' || !Number.isFinite(y)
+    ) {
+      throw new PayloadError('路边站牌数据损坏');
+    }
+    seen.add(id);
+    const valid: StationCatchment[] = [];
+    for (const c of circles) {
+      if (
+        !Array.isArray(c)
+        || c.length !== 3
+        || !c.every(v => typeof v === 'number' && Number.isFinite(v))
+        || c[2] <= 0
+        || c[2] > 5000
+      ) {
+        throw new PayloadError('路边站牌覆盖范围数据损坏');
+      }
+      valid.push([c[0], c[1], c[2]]);
+    }
+    out.push({ id, name, x, y, ...(valid.length && { catchment: valid }) });
+  }
+  return out.length ? out : undefined;
+}
+
 export function readFacilityRef(row: unknown): NonNullable<SerializedMeta['facilityRefs']>[number] {
   if (Array.isArray(row)) {
     const [i, entityId, baseResource] = row;
@@ -356,6 +449,8 @@ export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCac
   }
   const { roadNodes, crossings } = checkRoadMetadata(meta, meta.roadNodes === undefined ? 0 : edges.reduce((count, e) => count + Number(!e[0] && !e[9]), 0));
   const refs = checkFacilityRefs(meta);
+  const catchments = checkStationCatchments(meta);
+  const roadsideStops = checkRoadsideStops(meta);
   const routes = loadCachedRoutes && meta.routeDoc !== undefined ? unpackRouteDocument(meta.routeDoc) : undefined;
   return {
     ...(meta.packages && { packages: meta.packages }),
@@ -369,6 +464,7 @@ export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCac
     townBlocks,
     crossings,
     ...(roadNodes && { roadNodes }),
+    ...(roadsideStops && { roadsideStops }),
     ...(routes && { routes }),
     ...(meta.routingFacts && {routingFacts:meta.routingFacts}),
     ...(meta.routeCacheVersion !== undefined && {routeCacheVersion:meta.routeCacheVersion}),
@@ -381,6 +477,7 @@ export async function decodeMap(bytes: Uint8Array, {verifyNetwork=false, loadCac
       checkPlots(plots, surfaces);
       return {
         ...refs.get(i),
+        ...(catchments.has(i) && { catchment: catchments.get(i) }),
         ...(disableStation === true && { disableStation }),
         ...(plots && { plots }),
         ...(surfaces && { plotSurfaces: surfaces }),

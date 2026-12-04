@@ -385,18 +385,34 @@ test('viewer line drawer, route strip, overlap modes and hub lookup work end-to-
     assert.equal(await page.locator('#strip-legend, #line-opt-estimate, #line-opt-history').count(), 0);
     assert.equal(await page.locator('#line-opt-hubs').isChecked(), false);
 
-    await page.locator('#places').press('End');
-    assert.match(await page.textContent('#info'), /临河枢纽/);
-    assert.equal(await page.locator('#line-toggle').getAttribute('aria-expanded'), 'false');
-    assert.equal(await page.locator('#places').inputValue(), '');
-
-    await page.click('#line-toggle');
-    await page.locator('#places').press('Alt+ArrowDown');
+    await page.click('#places');
     await page.waitForSelector('#line-drawer', { state: 'hidden' });
+    assert.equal(await page.locator('#line-toggle').getAttribute('aria-expanded'), 'false');
+    await page.fill('#places-search', '临河枢纽');
+    await page.locator('#places-detail .places-row').filter({ hasText: '临河枢纽' }).click();
+    assert.match(await page.textContent('#info'), /临河枢纽/);
     await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#places-menu').evaluate(panel => panel.open), false);
+
     await page.click('#layer-menu summary');
+    // Clicking and dragging on the map must NOT close #layer-menu.
+    await page.mouse.click(960, 420);
+    await page.mouse.move(960, 420);
+    await page.mouse.down();
+    await page.mouse.move(1080, 480, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(await page.locator('#layer-menu').evaluate(panel => panel.open), true);
+
     await page.click('#places');
     assert.equal(await page.locator('#layer-menu').evaluate(panel => panel.open), false);
+    assert.equal(await page.locator('#places-menu').evaluate(panel => panel.open), true);
+    // Clicking and dragging on the map must NOT close #places-menu.
+    await page.mouse.click(960, 420);
+    await page.mouse.move(960, 420);
+    await page.mouse.down();
+    await page.mouse.move(1060, 380, { steps: 4 });
+    await page.mouse.up();
+    assert.equal(await page.locator('#places-menu').evaluate(panel => panel.open), true);
     await page.keyboard.press('Escape');
     await page.click('#line-toggle');
     await page.locator('#layer-menu summary').press('Enter');
@@ -404,8 +420,12 @@ test('viewer line drawer, route strip, overlap modes and hub lookup work end-to-
     await page.click('#line-toggle');
     assert.equal(await page.locator('#layer-menu').evaluate(panel => panel.open), false);
 
-    // Clicking empty map area does NOT auto-close the persistent left drawer.
+    // Clicking and dragging empty map area does NOT auto-close the persistent left drawer.
     await page.mouse.click(960, 420);
+    await page.mouse.move(960, 420);
+    await page.mouse.down();
+    await page.mouse.move(1040, 460, { steps: 4 });
+    await page.mouse.up();
     await page.waitForTimeout(100);
     assert.equal(await page.locator('#line-drawer').isVisible(), true);
 

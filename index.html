@@ -318,7 +318,31 @@
         <div class="map-tools">
           <div id="info" class="glass info" role="status"></div>
           <div class="glass dock">
-            <select id="places" aria-label="定位城市或设施"></select>
+            <details id="places-menu" class="map-popover" name="viewer-panel">
+              <summary id="places" class="btn">定位城市或设施</summary>
+              <div class="glass panel places-panel">
+                <div class="places-head">
+                  <div class="search-wrap">
+                    <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                      <circle cx="8.8" cy="8.8" r="5.6"/>
+                      <path d="M13.2 13.2L17.2 17.2" stroke-linecap="round"/>
+                    </svg>
+                    <input id="places-search" class="search-input" type="search" placeholder="筛选城市、产业或站名…" aria-label="筛选城市、产业或站名">
+                    <button id="places-search-clear" class="search-clear" type="button" aria-label="清空搜索" hidden>✕</button>
+                  </div>
+                  <div id="places-tabs" class="places-tabs" role="tablist" aria-label="地点分类">
+                    <button type="button" class="places-tab" role="tab" data-places-tab="city" aria-selected="true">城市</button>
+                    <button type="button" class="places-tab" role="tab" data-places-tab="industry" aria-selected="false">产业</button>
+                    <button type="button" class="places-tab" role="tab" data-places-tab="extra" aria-selected="false">枢纽与设施</button>
+                  </div>
+                  <div id="places-filters" class="places-filters" aria-label="快捷筛选"></div>
+                </div>
+                <div class="places-split">
+                  <div id="places-master" class="places-master" role="listbox" aria-label="主列表"></div>
+                  <div id="places-detail" class="places-detail" aria-label="配套车站与设施"></div>
+                </div>
+              </div>
+            </details>
             <button id="line-toggle" class="btn" type="button" aria-expanded="false" aria-controls="line-drawer" hidden>线路</button>
             <details id="layer-menu" class="map-popover" name="viewer-panel">
               <summary class="btn">图层与配色</summary>

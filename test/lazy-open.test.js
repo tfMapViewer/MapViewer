@@ -1765,3 +1765,293 @@ test('annotation visibility controls support independent icon/name modes, master
     }
   } finally { await context.close(); }
 });
+
+test('master-detail place picker groups stations under cities and industries, supports quick filters, transfer links, keyboard nav, and fits desktop/mobile in zh & en', { skip: skipReason }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => { window.__tf3EnableBench = true; });
+    await page.goto(base);
+    await page.setInputFiles('#file', minimalValidSave('places-demo.sav'));
+    await page.waitForSelector('#publish:not([hidden])');
+
+    // Inject cities, industries (direct + warehouse/shuttle transfer), warehouses, standalone hub, landmark, depot, catchment circles, and routes:
+    await page.evaluate(() => {
+      const view = window.__tf3Viewer.view;
+      view.setMap({
+        ...view.map,
+        cities: [
+          { x: 0, y: 0, name: '白山', buildings: 340 },
+          { x: 5000, y: 0, name: '海城', buildings: 220 },
+          { x: 8000, y: 0, name: '延吉', buildings: 180 },
+        ],
+        fac: [
+          { x: 200, y: 80, name: '白山中央车站', path: 'stations/rail/modular_station/modular_station.con', axes: [1, 0, 0, 1], slots: [] },
+          { x: 5200, y: 120, name: '海城港口', path: 'stations/water/harbor_modular.con', axes: [1, 0, 0, 1], slots: [], catchment: [[5200, 120, 175]] },
+          { x: 2200, y: 0, name: '朔州煤矿', path: 'industries/coal_mine/coal_mine.con', axes: [1, 0, 0, 1], slots: [] },
+          { x: 2360, y: 0, name: '煤矿装车点', path: 'stations/street/modular_street_station/modular_terminal.con', axes: [1, 0, 0, 1], slots: [], catchment: [[2360, 0, 175]] },
+          { x: 2200, y: 130, name: '煤矿外围站', path: 'stations/street/modular_street_station/modular_terminal.con', axes: [1, 0, 0, 1], slots: [], catchment: [[2200, 130, 100]] },
+          { x: 2510, y: 0, name: '煤矿仓库', path: 'warehouses/warehouse_modular.con', axes: [1, 0, 0, 1], slots: [] },
+          { x: 2650, y: 0, name: '煤矿铁路站', path: 'stations/rail/modular_station/modular_station.con', axes: [1, 0, 0, 1], slots: [], catchment: [[2650, 0, 150]] },
+          { x: 2200, y: 2600, name: '松原农场', path: 'industries/farm/farm.con', axes: [1, 0, 0, 1], slots: [] },
+          { x: 3500, y: 3800, name: '青岭编组站', path: 'stations/rail/modular_station/modular_station.con', axes: [1, 0, 0, 1], slots: [] },
+          { x: 5400, y: 300, name: '海城灯塔', path: 'landmarks/lighthouse/lighthouse.con', axes: [1, 0, 0, 1], slots: [] },
+          { x: 100, y: 300, name: '白山机务段', path: 'depots/rail/depot.con', axes: [1, 0, 0, 1], slots: [] },
+        ],
+      });
+      window.__tf3Viewer.setRoutes?.({
+        v: 1,
+        edges: [],
+        lines: [
+          {
+            id: 11,
+            name: '海城航线',
+            color: [0.2, 0.7, 0.9],
+            modes: 1 << 4,
+            stops: [
+              { id: 901, name: '海城港口', x: 5200, y: 120 },
+              { id: 902, name: '外海码头', x: 6500, y: 800 },
+            ],
+            legs: [],
+          },
+          {
+            id: 12,
+            name: '煤矿短驳线',
+            color: [0.3, 0.8, 0.5],
+            modes: 1 << 1,
+            stops: [
+              { id: 903, name: '煤矿装车点', x: 2360, y: 0 },
+              { id: 904, name: '煤矿外场', x: 2450, y: 350 },
+            ],
+            legs: [],
+          },
+          {
+            id: 13,
+            name: '煤炭干线',
+            color: [0.2, 0.5, 0.9],
+            modes: 1 << 3,
+            stops: [
+              { id: 905, name: '煤矿铁路站', x: 2650, y: 0 },
+              { id: 906, name: '青岭编组站', x: 3500, y: 3800 },
+            ],
+            legs: [],
+          },
+        ],
+      });
+    });
+
+    await page.click('#places');
+    await page.waitForSelector('#places-menu[open] .places-panel');
+
+    // Desktop opens with search focused (after <details> async toggle task).
+    await page.waitForFunction(() => document.activeElement?.id === 'places-search');
+
+    // Cities tab: 白山 selected first, right pane shows 白山中央车站.
+    assert.match(await page.textContent('#places-master'), /白山/);
+    assert.match(await page.textContent('#places-detail'), /白山中央车站/);
+
+    // Quick filters on Cities tab: 已通车 requires >= 1 line (excludes 白山 with 0-line station and 延吉 with no station).
+    await page.locator('#places-filters .places-chip').filter({ hasText: '已通车' }).click();
+    assert.equal(await page.locator('#places-master .places-master-item').count(), 1);
+    assert.match(await page.textContent('#places-master'), /海城/);
+    assert.doesNotMatch(await page.textContent('#places-master'), /白山/);
+    await page.locator('#places-filters .places-chip').filter({ hasText: '水运' }).click();
+    assert.equal(await page.locator('#places-master .places-master-item').count(), 1);
+    assert.match(await page.textContent('#places-master'), /海城/);
+    assert.match(await page.textContent('#places-detail'), /海城港口/);
+    await page.locator('#places-filters .places-chip').filter({ hasText: '全部' }).click();
+    assert.equal(await page.locator('#places-master .places-master-item').count(), 3);
+
+    // Keyboard ArrowDown and clicking left master item browse detail pane WITHOUT moving map camera yet.
+    const infoBeforeBrowse = await page.textContent('#info');
+    await page.focus('#places-search');
+    await page.keyboard.press('ArrowDown');
+    assert.match(await page.textContent('#places-detail'), /海城港口/);
+    assert.equal(await page.textContent('#info'), infoBeforeBrowse);
+
+    // Double-clicking an unselected city in the left master list focuses immediately on the first dblclick.
+    await page.locator('#places-master .places-master-item').filter({ hasText: '延吉' }).dblclick();
+    assert.match(await page.textContent('#info'), /延吉/);
+
+    // Single-clicking back to 海城 keeps focus on the master item without moving camera, then Focus button focuses it.
+    await page.locator('#places-master .places-master-item').filter({ hasText: '海城' }).click();
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('places-master-item')), true);
+    await page.locator('#places-detail .places-detail-head button').filter({ hasText: '定位城心' }).click();
+    assert.match(await page.textContent('#info'), /海城/);
+    assert.match(await page.textContent('#info'), /1 座车站/);
+    assert.match(await page.textContent('#info'), /相关线路（1）/);
+
+    // Clicking 海城港口 focuses the station, populates catchment overlay + 属 海城 chip in #info.
+    await page.locator('#places-detail .places-row').filter({ hasText: '海城港口' }).click();
+    assert.match(await page.textContent('#info'), /海城港口/);
+    assert.match(await page.textContent('#info'), /属 海城/);
+    const portOverlay = await page.evaluate(() => window.__tf3Viewer.view.relationOverlay);
+    assert.equal(portOverlay?.catchments?.length, 1);
+
+    // Industries tab: 朔州煤矿 shows direct station 煤矿装车点 AND warehouse transfer station 煤矿铁路站.
+    await page.click('[data-places-tab="industry"]');
+    assert.match(await page.textContent('#places-master'), /已接站/);
+    assert.match(await page.textContent('#places-master'), /待接站/);
+    const indDetail = await page.textContent('#places-detail');
+    assert.match(indDetail, /覆盖范围内（1）/);
+    assert.match(indDetail, /煤矿装车点/);
+    assert.match(indDetail, /附近车站（1）/);
+    assert.match(indDetail, /煤矿外围站/);
+    assert.match(indDetail, /经仓库 \/ 线路中转/);
+    assert.match(indDetail, /煤矿铁路站/);
+    assert.match(indDetail, /经煤矿仓库/);
+    assert.match(indDetail, /线路（2）/);
+
+    // Focusing 朔州煤矿 sets direct link ONLY for catchment station (not outer-ring nearby station) & transfer link.
+    await page.locator('#places-detail .places-detail-head button').filter({ hasText: '定位产业' }).click();
+    const coalOverlay = await page.evaluate(() => window.__tf3Viewer.view.relationOverlay);
+    assert.equal(coalOverlay?.links.filter(l => l.kind === 'direct').length, 1, 'expected exactly 1 direct relation link on canvas');
+    assert.ok(coalOverlay?.links.some(l => l.kind === 'transfer'), 'expected transfer relation link on canvas');
+    assert.match(await page.textContent('#info'), /覆盖 煤矿装车点/);
+    assert.match(await page.textContent('#info'), /附近 煤矿外围站/);
+    assert.match(await page.textContent('#info'), /全部 3 站/);
+
+    // Clicking an #info relation chip jumps directly to the station and shows back-links to industry & warehouse.
+    await page.locator('#info .info-chip').filter({ hasText: '覆盖 煤矿装车点' }).click();
+    assert.match(await page.textContent('#info'), /服务 朔州煤矿/);
+    assert.match(await page.textContent('#info'), /覆盖 煤矿仓库/);
+
+    // Clicking 线路（2） in industry detail header opens #line-drawer filtered to both industry lines (Touchpoint 4).
+    await page.locator('#places-detail .places-lines-btn').click();
+    await page.waitForSelector('#line-drawer:not([hidden])');
+    assert.match(await page.textContent('#line-station-filter-text'), /相关线路：朔州煤矿/);
+    assert.equal(await page.locator('#line-list .line-row').count(), 2);
+    await page.click('#line-station-filter-clear');
+    assert.equal(await page.locator('#line-list .line-row').count(), 3);
+
+    // Re-open places panel to continue testing quick filters and extra buckets.
+    await page.click('#places');
+    await page.waitForSelector('#places-menu[open] .places-panel');
+    await page.click('[data-places-tab="industry"]');
+
+    // Quick filters on Industries tab: 待接站 narrows to 松原农场; type select filters by category.
+    await page.locator('#places-filters .places-chip').filter({ hasText: '待接站' }).click();
+    assert.equal(await page.locator('#places-master .places-master-item').count(), 1);
+    assert.match(await page.textContent('#places-master'), /松原农场/);
+    await page.locator('#places-filters .places-chip').filter({ hasText: '全部' }).click();
+    const firstTypeVal = await page.locator('#places-filters .places-type-select option').nth(1).getAttribute('value');
+    await page.selectOption('#places-filters .places-type-select', firstTypeVal);
+    assert.equal(await page.locator('#places-master .places-master-item').count(), 1);
+    await page.selectOption('#places-filters .places-type-select', '');
+    assert.equal(await page.locator('#places-master .places-master-item').count(), 2);
+
+    // Hubs & other tab: shows standalone hubs, warehouses with connected stations, landmarks, and depots.
+    await page.click('[data-places-tab="extra"]');
+    assert.match(await page.textContent('#places-detail'), /青岭编组站/);
+    await page.locator('#places-master .places-master-item').filter({ hasText: '仓库' }).click();
+    const whDetail = await page.textContent('#places-detail');
+    assert.match(whDetail, /煤矿仓库/);
+    assert.match(whDetail, /2 站/);
+    await page.locator('#places-master .places-master-item').filter({ hasText: '地标' }).click();
+    assert.match(await page.textContent('#places-detail'), /海城灯塔/);
+    await page.locator('#places-master .places-master-item').filter({ hasText: '维护与其他设施' }).click();
+    assert.match(await page.textContent('#places-detail'), /白山机务段/);
+
+    // Search filters by station name across tabs, Escape clears search first, second Escape closes popover.
+    await page.click('[data-places-tab="city"]');
+    await page.fill('#places-search', '港口');
+    assert.equal(await page.locator('#places-master .places-master-item').count(), 1);
+    assert.match(await page.textContent('#places-detail'), /海城港口/);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.inputValue('#places-search'), '');
+    assert.equal(await page.locator('#places-menu').evaluate(el => el.open), true);
+    assert.equal(await page.locator('#places-master .places-master-item').count(), 3);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#places-menu').evaluate(el => el.open), false);
+
+    // Narrow mobile layout check in both zh-CN and en: no horizontal overflow, plus English UI labels check.
+    for (const [origin, lang] of [[base, 'zh-CN'], [base.replace('127.0.0.1', 'localhost'), 'en']]) {
+      await page.setViewportSize({ width: 360, height: 740 });
+      await page.goto(origin);
+      await page.setInputFiles('#file', minimalValidSave('places-mobile.sav'));
+      await page.waitForSelector('#publish:not([hidden])');
+      if (lang === 'en') {
+        await page.evaluate(() => {
+          const view = window.__tf3Viewer.view;
+          view.setMap({
+            ...view.map,
+            cities: [
+              { x: 0, y: 0, name: 'Harborview', buildings: 1 },
+              { x: 5000, y: 0, name: 'Idleburg', buildings: 10 },
+            ],
+            fac: [
+              { x: 150, y: 0, name: 'Harborview Rail', path: 'stations/rail/modular_station/modular_station.con', axes: [1, 0, 0, 1], slots: [], catchment: [[150, 0, 175]] },
+              { x: 5100, y: 0, name: 'Idleburg Bus', path: 'stations/street/modular_street_station/modular_terminal.con', axes: [1, 0, 0, 1], slots: [] },
+              { x: 2000, y: 0, name: 'North Coal Mine', path: 'industries/coal_mine/coal_mine.con', axes: [1, 0, 0, 1], slots: [] },
+              { x: 2090, y: 0, name: 'Mine Truck Bay', path: 'stations/street/modular_street_station/modular_terminal.con', axes: [1, 0, 0, 1], slots: [], catchment: [[2090, 0, 100]] },
+              { x: 2000, y: 130, name: 'Mine Outer Stop', path: 'stations/street/modular_street_station/modular_terminal.con', axes: [1, 0, 0, 1], slots: [], catchment: [[2000, 130, 100]] },
+            ],
+          });
+          window.__tf3Viewer.setRoutes?.({
+            v: 1,
+            edges: [],
+            lines: [{
+              id: 21,
+              name: 'Coal Express',
+              color: [0.2, 0.5, 0.9],
+              modes: 1 << 3,
+              stops: [
+                { id: 951, name: 'Harborview Rail', x: 150, y: 0 },
+                { id: 952, name: 'Mine Truck Bay', x: 2090, y: 0 },
+              ],
+              legs: [],
+            }],
+          });
+        });
+      }
+      await page.click('#places');
+      await page.waitForSelector('#places-menu[open] .places-panel');
+      if (lang === 'en') {
+        const panelText = await page.textContent('#places-menu .places-panel');
+        assert.match(panelText, /Cities 2/);
+        assert.match(panelText, /Industries 1/);
+        assert.doesNotMatch(panelText, /[\u4e00-\u9fff]/);
+        // Served filter excludes Idleburg (station with 0 lines) and keeps Harborview (1 line).
+        await page.locator('#places-filters .places-chip').filter({ hasText: 'Served' }).click();
+        assert.equal(await page.locator('#places-master .places-master-item').count(), 1);
+        assert.match(await page.textContent('#places-master'), /Harborview/);
+        assert.match(await page.textContent('#places-detail'), /1 building · 1 station/);
+        assert.match(await page.textContent('#places-detail'), /Focus city/);
+        await page.locator('#places-detail .places-detail-head button').filter({ hasText: 'Focus city' }).click();
+        const infoText = await page.textContent('#info');
+        assert.match(infoText, /1 station/);
+        assert.match(infoText, /Lines \(1\)/);
+        assert.doesNotMatch(infoText, /[\u4e00-\u9fff]/);
+        // Industries tab: inside 90m/100m is In catchment, outer 130m/100m is Nearby stations.
+        await page.click('[data-places-tab="industry"]');
+        const enIndDetail = await page.textContent('#places-detail');
+        assert.match(enIndDetail, /In catchment \(1\)/);
+        assert.match(enIndDetail, /Mine Truck Bay/);
+        assert.match(enIndDetail, /Nearby stations \(1\)/);
+        assert.match(enIndDetail, /Mine Outer Stop/);
+        assert.doesNotMatch(enIndDetail, /[\u4e00-\u9fff]/);
+        await page.locator('#places-detail .places-detail-head button').filter({ hasText: 'Focus' }).click();
+        const enIndInfo = await page.textContent('#info');
+        assert.match(enIndInfo, /In range: Mine Truck Bay/);
+        assert.match(enIndInfo, /Nearby: Mine Outer Stop/);
+        assert.doesNotMatch(enIndInfo, /[\u4e00-\u9fff]/);
+        const enIndOverlay = await page.evaluate(() => window.__tf3Viewer.view.relationOverlay);
+        assert.equal(enIndOverlay?.links.filter(l => l.kind === 'direct').length, 1);
+      }
+      const box = await page.evaluate(() => {
+        const panel = document.querySelector('#places-menu .places-panel');
+        const rect = panel.getBoundingClientRect();
+        return {
+          lang: document.documentElement.lang,
+          scrollWidth: panel.scrollWidth,
+          clientWidth: panel.clientWidth,
+          right: rect.right,
+          vw: window.innerWidth,
+        };
+      });
+      assert.equal(box.lang, lang);
+      assert.ok(box.scrollWidth <= box.clientWidth + 1, `${lang} places panel overflow: ${box.scrollWidth} > ${box.clientWidth}`);
+      assert.ok(box.right <= box.vw + 1, `${lang} places panel outside viewport: ${box.right} > ${box.vw}`);
+    }
+  } finally { await context.close(); }
+});

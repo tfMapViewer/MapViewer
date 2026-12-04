@@ -33,19 +33,20 @@ export function readStations(lines, context) {
       const members = [...new Set([...groups.values()].flat())];
       if (!members.length) continue;
       for (const stationType of sharedTypes(members,groupType-3)) {
-        const terminals = readTerminals(stationType,context);
-        if (terminals && (!stops.length || stops.some(s => terminals.get(groups.get(s.id)?.[s.station])?.[s.terminal] !== undefined)))
-          return {groups,terminals};
+        const result = readTerminals(stationType,context);
+        if (result && (!stops.length || stops.some(s => result.terminals.get(groups.get(s.id)?.[s.station])?.[s.terminal] !== undefined)))
+          return {groups, terminals: result.terminals, catchments: result.catchments};
       }
     }
   }
 }
 
-function readTerminals(stationType, {tables,idSlots,ents,U,B,size,version}) {
+function readTerminals(stationType, {tables,idSlots,ents,U,F,B,size,version}) {
   const networkType = 3;
   const nodeKey = (entity,index) => entity * 65536 + index;
   const stationsBySlot = idSlots(stationType);
   const terminals = new Map();
+  const catchments = new Map();
   for (const [start, n] of tables(stationType, 17)) {
     let p = start;
     function vector(stride) {
@@ -83,13 +84,29 @@ function readTerminals(stationType, {tables,idSlots,ents,U,B,size,version}) {
         if (B(p) > 1) throw invalidCandidate;
         p += 1 + 4 * B(p); // optional station tag
         vector(8); p += 4; // shared pool edges and capacity
-        vector(16); // catchment circles
+        // catchment circles: vec<{ vec3 pos; float radius }> (16 bytes each)
+        if (p + 4 > size) throw invalidCandidate;
+        const circleCount = U(p); p += 4;
+        if (circleCount > 4096 || p + 16 * circleCount > size) throw invalidCandidate;
+        if (F && stationsBySlot.has(i) && circleCount > 0) {
+          const circles = [];
+          for (let c = 0; c < circleCount; c++) {
+            const cx = F(p + 16 * c), cy = F(p + 16 * c + 4), cr = F(p + 16 * c + 12);
+            if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cr)) continue;
+            if (cr > 0 && cr <= 5000) {
+              circles.push([Math.round(cx * 10) / 10, Math.round(cy * 10) / 10, Math.round(cr * 10) / 10]);
+            }
+          }
+          if (circles.length) catchments.set(stationsBySlot.get(i), circles);
+        }
+        p += 16 * circleCount;
       }
       break;
     } catch (error) {
       if (error !== invalidCandidate) throw error;
       terminals.clear();
+      catchments.clear();
     }
   }
-  if (terminals.size === stationsBySlot.size) return terminals;
+  if (terminals.size === stationsBySlot.size) return { terminals, catchments };
 }

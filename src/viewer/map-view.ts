@@ -1,4 +1,5 @@
 import { prepareTransportSeams } from './transport-seam.ts';
+import { computeCircleUnionLoops, type CircleUnionLoop } from './circle-union.ts';
 import { interpolateCamera, type CameraPose } from './camera-motion.ts';
 import { ui } from './site-language.ts';
 import { COVER_EDGE, encodeCover } from './map-cover.ts';
@@ -89,6 +90,7 @@ import type {
   RouteLine,
   RouteStop,
   ShoreTile,
+  StationCatchment,
   TerrainBounds,
   TownBlock,
 } from '../shared/types.ts';
@@ -145,12 +147,14 @@ export interface MapPoint {
   slots?: FacilitySlot[];
   plots?: PlotRing[];
   plotSurfaces?: Record<number, PlotSurfaceId>;
+  catchment?: StationCatchment[];
   entityId?: number;
   baseResource?: true;
   city?: boolean;
   buildings?: number;
   population?: number;
   station?: boolean;
+  roadsideStop?: true;
   warehouse?: FacilityRecord | null;
   warehouseSite?: WarehouseSite | null;
   industry?: string | null;
@@ -172,6 +176,31 @@ export interface MapPoint {
   resourceId?: string;
   depth?: number;
   asset?: InfrastructureCatalogAsset;
+}
+
+export interface RelationLink {
+  from: [number, number];
+  to: [number, number];
+  kind: 'direct' | 'transfer' | 'warehouse';
+}
+
+export interface RelationNode {
+  x: number;
+  y: number;
+  role: 'anchor' | 'direct' | 'transfer' | 'warehouse';
+}
+
+export interface RelationPlotHighlight {
+  plots: PlotRing[];
+  kind: 'direct' | 'warehouse';
+}
+
+export interface RelationOverlay {
+  links: RelationLink[];
+  nodes: RelationNode[];
+  catchments?: StationCatchment[];
+  catchmentLoops?: CircleUnionLoop[];
+  plotHighlights?: RelationPlotHighlight[];
 }
 
 export interface MapViewOptions {
@@ -386,6 +415,7 @@ export function facilityKind(p: MapPoint): string {
     if (p.level !== undefined && p.level >= 1 && p.level <= 3) return ui(`地标 · 施工阶段 ${p.level}`, `Landmark · Construction stage ${p.level}`);
     return p.level === 0 ? ui('地标 · 待施工', 'Landmark · Awaiting construction') : ui('地标 · 施工进度未知', 'Landmark · Construction progress unknown');
   }
+  if (p.roadsideStop) return ui('路边站牌', 'Roadside stop');
   if (p.typeName) return p.typeName;
   const a = localResourcePath(p.path || '').split('/');
   if (p.asset) return ASSET_GROUP_LABELS[p.asset.group] || ui('设施', 'Facility');
@@ -503,6 +533,76 @@ export function buildPoints(map: MapData, dictionary?: ResourceDictionary | null
       point.hqWorldRadius = radius + 64 * Math.hypot(...site.axes);
     }
     points.push(point);
+  }
+  const stationFacs = points.filter(p => p.station);
+  const seenStop = new Set<number>();
+  if (map.roadsideStops?.length) {
+    for (const stop of map.roadsideStops) {
+      if (seenStop.has(stop.id)) continue;
+      seenStop.add(stop.id);
+      points.push({
+        x: stop.x,
+        y: stop.y,
+        name: stop.name || '',
+        entityId: stop.id,
+        station: true,
+        roadsideStop: true,
+        path: 'stations/street/roadside_stop.con',
+        ...(stop.catchment?.length && { catchment: stop.catchment }),
+      });
+    }
+  }
+  if (!map.roadsideStops && map.routes?.lines?.length) {
+    // Legacy published maps without meta.roadsideStops: synthesize peer roadside stops from unique
+    // route stops using 1-to-1 matching against .con station buildings.
+    const routeStops: { id: number; name: string; x: number; y: number }[] = [];
+    for (const line of map.routes.lines) {
+      for (const stop of line.stops || []) {
+        if (seenStop.has(stop.id)) continue;
+        const pos = stop.x != null && stop.y != null ? [stop.x, stop.y] : stop.platform;
+        if (!pos || !Number.isFinite(pos[0]) || !Number.isFinite(pos[1])) continue;
+        seenStop.add(stop.id);
+        routeStops.push({ id: stop.id, name: stop.name || '', x: pos[0], y: pos[1] });
+      }
+    }
+    if (routeStops.length) {
+      const pairs: { stop: typeof routeStops[number]; fac: MapPoint; dist: number; bothNamed: boolean }[] = [];
+      for (const stop of routeStops) {
+        const stopName = stop.name.trim();
+        for (const f of stationFacs) {
+          const facName = f.name.trim();
+          const bothNamed = Boolean(stopName && facName);
+          if (bothNamed && stopName !== facName) continue;
+          let d = Math.hypot(f.x - stop.x, f.y - stop.y);
+          for (const [cx, cy] of f.catchment || []) {
+            const cd = Math.hypot(cx - stop.x, cy - stop.y);
+            if (cd < d) d = cd;
+          }
+          if (d > (bothNamed ? 180 : 25)) continue;
+          pairs.push({ stop, fac: f, dist: d, bothNamed });
+        }
+      }
+      pairs.sort((a, b) => Number(b.bothNamed) - Number(a.bothNamed) || a.dist - b.dist);
+      const matchedStop = new Set<number>();
+      const matchedFac = new Set<MapPoint>();
+      for (const { stop, fac: f } of pairs) {
+        if (matchedStop.has(stop.id) || matchedFac.has(f)) continue;
+        matchedStop.add(stop.id);
+        matchedFac.add(f);
+      }
+      for (const stop of routeStops) {
+        if (matchedStop.has(stop.id)) continue;
+        points.push({
+          x: stop.x,
+          y: stop.y,
+          name: stop.name,
+          entityId: stop.id,
+          station: true,
+          roadsideStop: true,
+          path: 'stations/street/roadside_stop.con',
+        });
+      }
+    }
   }
   const mission = missionEntities(map.packages);
   for (const p of points) {
@@ -714,6 +814,7 @@ export class MapView {
   };
   routeLayout: RouteLayoutIndex | null = null;
   routeLayoutDirty = true;
+  relationOverlay: RelationOverlay | null = null;
   infraMarkersVisible = false;
   fallbacks = new WeakMap<FacilityRecord, { ops: FallbackOp[]; art: MapArt | null }>();
   redraw: () => void;
@@ -861,6 +962,7 @@ export class MapView {
     this.map = map;
     this.routeLayout = null;
     this.routeLayoutDirty = true;
+    this.relationOverlay = null;
     this.hubHits = [];
     this.stopBadges = [];
     this.lineStrokeHits = [];
@@ -1103,6 +1205,18 @@ export class MapView {
     const zoom = p.city ? .24 : local.startsWith('stations/rail/') ? 1.65 : local.startsWith('stations/air/') ? 1.1 : .65;
     const { x, y } = p.warehouseSite || p;
     this.animateCamera({ cx: x, cy: y, z: zoom, angle: this.angle }, { duration: 550 });
+  }
+
+  setRelationOverlay(overlay: RelationOverlay | null): void {
+    this.relationOverlay = overlay
+      ? {
+          ...overlay,
+          catchmentLoops: overlay.catchments?.length
+            ? computeCircleUnionLoops(overlay.catchments)
+            : undefined,
+        }
+      : null;
+    if (this.map) this.draw(true);
   }
 
   setLineState(partial: Partial<LineOverlayState>): void {
@@ -1508,7 +1622,7 @@ export class MapView {
     if (whole) {
       await Promise.all([this.landmarkArtReady, this.mapArtReady]);
       if (this.map !== map) throw new Error(ui('地图已切换，请重新导出。', 'The map changed. Export it again.'));
-      const camera = Object.assign(Object.create(this), { cx, cy, z, angle, finishShore: true }) as MapView;
+      const camera = Object.assign(Object.create(this), { cx, cy, z, angle, finishShore: true, relationOverlay: null }) as MapView;
       render(ctx, camera, canvas.width, canvas.height, 1, true);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.globalCompositeOperation = 'destination-over';
@@ -1852,6 +1966,152 @@ function drawNetwork(ctx: CanvasRenderingContext2D, v: MapView, index: EdgeIndex
   }
 }
 
+function drawRelationOverlay(
+  ctx: CanvasRenderingContext2D,
+  overlay: RelationOverlay,
+  project: (x: number, y: number) => [number, number],
+  basis: readonly [number, number],
+  W: number,
+  H: number,
+  z: number,
+): void {
+  ctx.save();
+  // 1. Merged outer-contour station catchment union (single-layer fill + continuous solid border, no internal crossings).
+  const loops = overlay.catchmentLoops ?? (overlay.catchments?.length ? computeCircleUnionLoops(overlay.catchments) : null);
+  if (loops?.length) {
+    const rot = Math.atan2(basis[1], basis[0]);
+    const path = new Path2D();
+    let hasGeometry = false;
+    for (const loop of loops) {
+      if (!loop.length) continue;
+      if (loop.length === 1 && loop[0].full) {
+        const arc = loop[0];
+        const sr = arc.r * z;
+        if (sr < 3) continue;
+        const [sx, sy] = project(arc.cx, arc.cy);
+        if (sx + sr < -20 || sx - sr > W + 20 || sy + sr < -20 || sy - sr > H + 20) continue;
+        path.moveTo(sx + sr, sy);
+        path.arc(sx, sy, sr, 0, Math.PI * 2);
+        hasGeometry = true;
+        continue;
+      }
+      let maxSr = 0;
+      let loopVisible = false;
+      for (const arc of loop) {
+        const sr = arc.r * z;
+        if (sr > maxSr) maxSr = sr;
+        const [sx, sy] = project(arc.cx, arc.cy);
+        if (sx + sr >= -20 && sx - sr <= W + 20 && sy + sr >= -20 && sy - sr <= H + 20) loopVisible = true;
+      }
+      if (maxSr < 2 || !loopVisible) continue;
+      let started = false;
+      for (const arc of loop) {
+        const sr = arc.r * z;
+        const [sx, sy] = project(arc.cx, arc.cy);
+        const screenStart = rot - arc.start;
+        const screenEnd = rot - arc.end;
+        if (!started) {
+          path.moveTo(sx + sr * Math.cos(screenStart), sy + sr * Math.sin(screenStart));
+          started = true;
+        }
+        path.arc(sx, sy, sr, screenStart, screenEnd, true);
+      }
+      if (started) {
+        path.closePath();
+        hasGeometry = true;
+      }
+    }
+    if (hasGeometry) {
+      ctx.fillStyle = 'rgba(111, 211, 167, 0.10)';
+      ctx.fill(path);
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = 'rgba(12, 20, 24, 0.36)';
+      ctx.stroke(path);
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = 'rgba(129, 217, 184, 0.84)';
+      ctx.stroke(path);
+    }
+  }
+  // 2. Highlight covered facility ground plots while keeping building art visible.
+  if (overlay.plotHighlights?.length) {
+    ctx.lineJoin = 'round';
+    for (const hl of overlay.plotHighlights) {
+      const plotPath = new Path2D();
+      let hasPlot = false;
+      for (const ring of hl.plots) {
+        const n = (ring.length - 1) >> 1;
+        if (n < 3) continue;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (let i = 0; i < n; i++) {
+          const [sx, sy] = project(ring[1 + i * 2], ring[2 + i * 2]);
+          if (sx < minX) minX = sx;
+          if (sx > maxX) maxX = sx;
+          if (sy < minY) minY = sy;
+          if (sy > maxY) maxY = sy;
+          if (i === 0) plotPath.moveTo(sx, sy);
+          else plotPath.lineTo(sx, sy);
+        }
+        if (maxX < -20 || minX > W + 20 || maxY < -20 || minY > H + 20) continue;
+        plotPath.closePath();
+        hasPlot = true;
+      }
+      if (!hasPlot) continue;
+      ctx.fillStyle = hl.kind === 'warehouse' ? 'rgba(240, 201, 126, 0.28)' : 'rgba(111, 211, 167, 0.24)';
+      ctx.fill(plotPath);
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = hl.kind === 'warehouse' ? 'rgba(240, 201, 126, 0.86)' : 'rgba(111, 211, 167, 0.86)';
+      ctx.stroke(plotPath);
+    }
+  }
+  // 3. Temporary spatial topology links between selected entity and its related facilities.
+  if (overlay.links.length) {
+    ctx.lineCap = 'round';
+    for (const link of overlay.links) {
+      const [x1, y1] = project(link.from[0], link.from[1]);
+      const [x2, y2] = project(link.to[0], link.to[1]);
+      if (Math.hypot(x2 - x1, y2 - y1) < 4) continue;
+      if (
+        (x1 < -40 && x2 < -40) || (x1 > W + 40 && x2 > W + 40)
+        || (y1 < -40 && y2 < -40) || (y1 > H + 40 && y2 > H + 40)
+      ) continue;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.setLineDash(link.kind === 'direct' ? [] : link.kind === 'transfer' ? [6, 4] : [3, 3]);
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = 'rgba(12, 20, 24, 0.65)';
+      ctx.stroke();
+      ctx.lineWidth = link.kind === 'warehouse' ? 1.8 : 2;
+      ctx.strokeStyle = link.kind === 'direct' ? '#6fd3a7' : link.kind === 'transfer' ? '#e6b86a' : '#f0c97e';
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+  // 3. Highlight rings on the selected anchor and related nodes.
+  for (const node of overlay.nodes) {
+    const [sx, sy] = project(node.x, node.y);
+    if (sx < -24 || sx > W + 24 || sy < -24 || sy > H + 24) continue;
+    const radius = node.role === 'anchor' ? 12 : node.role === 'warehouse' ? 10 : 9.5;
+    ctx.beginPath();
+    ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(12, 20, 24, 0.72)';
+    ctx.stroke();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = node.role === 'anchor'
+      ? '#f3fff9'
+      : node.role === 'direct'
+        ? '#6fd3a7'
+        : node.role === 'transfer'
+          ? '#e6b86a'
+          : '#f0c97e';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: number, dpr: number, labels: boolean): void {
   v.iconHits = [];
   v.labelHits = [];
@@ -1871,6 +2131,9 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
   if (v.lineState.active) {
     drawLinesOverlay(ctx, v, W, H, ox, oy, z, labels);
   }
+  if (labels && v.relationOverlay) {
+    drawRelationOverlay(ctx, v.relationOverlay, project, v.basis, W, H, z);
+  }
   if (!annotations) {
     if (labels && v.lineState.active) drawLineCallouts(ctx, v, W, H, ox, oy, z);
     ctx.restore();
@@ -1886,7 +2149,10 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
   for (const p of v.points) {
     const style = p.city ? styles.city : p.industry ? styles.industry : p.station ? styles.station
       : p.landmark ? styles.landmark : p.warehouse ? styles.infra : styles.other;
-    if (!(style.icon || style.name) || (p.industry && filter && p.industry !== filter)) continue;
+    const stopFade = p.roadsideStop ? fadeBetween(z, .35, .55) : 1;
+    const iconAlpha = style.icon * stopFade;
+    const nameAlpha = style.name * stopFade;
+    if (!(iconAlpha || nameAlpha) || (p.industry && filter && p.industry !== filter)) continue;
     const position = p.warehouseSite || p;
     const [anchorX, y] = project(position.x, position.y);
     const x = anchorX + industryBadgeOffset(p, v);
@@ -1896,12 +2162,20 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
       p.shape || (z >= INDUSTRY_ZOOM && p.planId && (v.art?.industryBases.get(p.planId) || v.art?.industryShapes.get(p.planId))),
     );
     const warehousePlan = Boolean(z >= NEAR_INFRA && p.warehouseSite?.hasPlan);
-    const badge = Boolean(style.icon && !warehousePlan && !hasPlan);
+    const badge = Boolean(iconAlpha && !warehousePlan && !hasPlan);
     const iconKey = p.city ? 'city' : p.icon;
-    const icon = badge && iconKey ? iconImages.get(iconKey) : undefined;
+    const icon = badge && !p.roadsideStop && iconKey ? iconImages.get(iconKey) : undefined;
     if (badge) {
-      ctx.globalAlpha = style.icon;
-      if (p.landmark) {
+      ctx.globalAlpha = iconAlpha;
+      if (p.roadsideStop) {
+        ctx.beginPath();
+        ctx.arc(x, y, 4.2, 0, Math.PI * 2);
+        ctx.fillStyle = '#2d7d69';
+        ctx.strokeStyle = '#f4f2e8';
+        ctx.lineWidth = 1.6;
+        ctx.fill();
+        ctx.stroke();
+      } else if (p.landmark) {
         // A small flag locates a site whose appearance is not confirmed.
         ctx.beginPath(); ctx.moveTo(x - 3, y + 6); ctx.lineTo(x - 3, y - 6);
         ctx.lineTo(x + 6, y - 4); ctx.lineTo(x - 3, y);
@@ -1914,16 +2188,19 @@ function drawMarkers(ctx: CanvasRenderingContext2D, v: MapView, W: number, H: nu
       }
       v.iconHits.push({ x, y, p });
     }
-    if (style.name && y >= 18) { // Leave room above the anchor for a complete label.
-      let offset = icon ? size / 2 + 2 : badge ? 5 : 0;
+    if (nameAlpha && y >= 18) { // Leave room above the anchor for a complete label.
+      let offset = icon ? size / 2 + 2 : badge ? (p.roadsideStop ? 7 : 5) : 0;
       if (p.shape && p.axes) {
         offset = z * footprintRight(p.axes, p.shape.bounds, v) + 3;
       }
-      placed.push({ x: x + offset, y: y - 3, p, alpha: style.name });
+      placed.push({ x: x + offset, y: y - 3, p, alpha: nameAlpha });
     }
   }
   const used = v.labelHits;
-  placed.sort((a, b) => Number(!!b.p.city) - Number(!!a.p.city));
+  placed.sort((a, b) => (
+    Number(!!b.p.city) - Number(!!a.p.city)
+    || Number(!!a.p.roadsideStop) - Number(!!b.p.roadsideStop)
+  ));
   const dimmed = v.lineState.active && v.lineState.dimMap;
   for (const { x, y, p, alpha } of placed) {
     ctx.font = p.city ? 'bold 13px system-ui, "Microsoft YaHei", sans-serif' : '12px system-ui, "Microsoft YaHei", sans-serif';

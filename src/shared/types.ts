@@ -89,6 +89,18 @@ export type PlotSurfaceId =
   | 'crop'
   | 'forest';
 
+/** [x, y, radius] in world metres from the game's Station catchment circles. */
+export type StationCatchment = [x: number, y: number, radius: number];
+
+/** Roadside bus/tram stop (StationGroup without a .con station building). */
+export interface RoadsideStopRecord {
+  id: number;
+  name: string;
+  x: number;
+  y: number;
+  catchment?: StationCatchment[];
+}
+
 export interface FacilityRecord {
   disableStation?: true;
   path: string;
@@ -100,6 +112,7 @@ export interface FacilityRecord {
   level?: number;
   plots?: PlotRing[];
   plotSurfaces?: Record<number, PlotSurfaceId>;
+  catchment?: StationCatchment[];
   entityId?: number;
   baseResource?: true;
 }
@@ -206,6 +219,7 @@ export interface MapData {
   roadNodes?: number[];
   crossings?: CrossingRecord[];
   fac: FacilityRecord[];
+  roadsideStops?: RoadsideStopRecord[];
   cities: CityRecord[];
   townBlocks?: TownBlock[];
   models?: string[];

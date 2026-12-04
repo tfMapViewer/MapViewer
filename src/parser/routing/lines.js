@@ -1,7 +1,7 @@
 import { collectNetwork } from './network-capture.js';
 // Component arrays have a free-slot vector followed by an allocated row count.
 // Verify the allocation against live entities before following any row references.
-export function collectLineFacts({ streetPairs, version, railSignals, counts, ents, names, size, hits, positions, U, F, B, centers }) {
+export function collectLineFacts({ streetPairs, version, railSignals, counts, ents, names, size, hits, positions, U, F, B, centers, onStationCatchments }) {
   const waypointBytes = version === 568 ? 16 : 20;
   const stopTail = version === 568 ? 15 : 19;
   const colorType = names.type + 1;
@@ -50,7 +50,7 @@ export function collectLineFacts({ streetPairs, version, railSignals, counts, en
     }
   }
   function collect(lines, lineType) {
-    return collectNetwork(lines, {centers, streetPairs, version, railSignals, counts, lineType, tables, idSlots, ents, names, size, U, F, B});
+    return collectNetwork(lines, {centers, streetPairs, version, railSignals, counts, lineType, tables, idSlots, ents, names, size, U, F, B, onStationCatchments});
   }
   if (!ids.length) return collect([], undefined);
   let colors;

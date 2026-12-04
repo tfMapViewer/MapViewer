@@ -84,8 +84,8 @@ export async function validateMapMetadata(reader, length) {
     header: {}, facilities: { facilities: 0, industries: 0, railStations: 0, airports: 0 },
     cities: 0, roadNodes: undefined, lines: undefined,
   };
-  const fields = new Set(), structures = new Set(), facilityRefs = new Set();
-  let maxStructure = -1, maxFacilityRef = -1, maxModelRef = -1, models = 0, templateCount = 0, maxTemplateRef = -1;
+  const fields = new Set(), structures = new Set(), facilityRefs = new Set(), catchmentRefs = new Set(), roadsideStopIds = new Set();
+  let maxStructure = -1, maxFacilityRef = -1, maxCatchmentRef = -1, maxModelRef = -1, models = 0, templateCount = 0, maxTemplateRef = -1;
   const json = new JsonRecordReader(function* (json) {
     yield* json.object(function* (field) {
       uniqueField(fields, field);
@@ -168,6 +168,35 @@ export async function validateMapMetadata(reader, length) {
             if (typeof row !== 'string') throw corrupt();
           }, undefined, true);
           break;
+        case 'stationCatchments':
+          yield* json.array(row => {
+            if (!Array.isArray(row) || row.length < 2 || row.length > 257) throw new PayloadError('车站覆盖范围数据损坏');
+            const [index, ...circles] = row;
+            if (!Number.isInteger(index) || index < 0 || catchmentRefs.has(index)) throw new PayloadError('车站覆盖范围数据损坏');
+            for (const c of circles) {
+              if (!Array.isArray(c) || c.length !== 3 || !c.every(v => typeof v === 'number' && Number.isFinite(v)) || c[2] <= 0 || c[2] > 5000) {
+                throw new PayloadError('车站覆盖范围数据损坏');
+              }
+            }
+            catchmentRefs.add(index);
+            maxCatchmentRef = Math.max(maxCatchmentRef, index);
+          }, () => new PayloadError('车站覆盖范围数据损坏'), true);
+          break;
+        case 'roadsideStops':
+          yield* json.array(row => {
+            if (!Array.isArray(row) || row.length < 4 || row.length > 260) throw new PayloadError('路边站牌数据损坏');
+            const [id, name, x, y, ...circles] = row;
+            if (!Number.isSafeInteger(id) || id < 0 || roadsideStopIds.has(id)
+                || typeof name !== 'string' || typeof x !== 'number' || !Number.isFinite(x)
+                || typeof y !== 'number' || !Number.isFinite(y)) throw new PayloadError('路边站牌数据损坏');
+            for (const c of circles) {
+              if (!Array.isArray(c) || c.length !== 3 || !c.every(v => typeof v === 'number' && Number.isFinite(v)) || c[2] <= 0 || c[2] > 5000) {
+                throw new PayloadError('路边站牌覆盖范围数据损坏');
+              }
+            }
+            roadsideStopIds.add(id);
+          }, () => new PayloadError('路边站牌数据损坏'), true);
+          break;
         default: {
           const value = yield* json.value();
           if (['format', 'game', 'date', 'sourceSha256', 'routeCacheVersion', 'edgeCount', 'terrain'].includes(field)) {
@@ -185,6 +214,7 @@ export async function validateMapMetadata(reader, length) {
   });
   json.finish();
   if (!fields.has('cities') || !fields.has('fac') || maxFacilityRef >= result.facilities.facilities) throw badFacility();
+  if (maxCatchmentRef >= result.facilities.facilities) throw new PayloadError('车站覆盖范围数据损坏');
   if (maxModelRef >= models) throw badModels();
   if (maxTemplateRef >= templateCount) throw corrupt();
   if (maxStructure >= result.header.edgeCount) throw new PayloadError('地图桥隧数据损坏');

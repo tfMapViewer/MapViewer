@@ -27,6 +27,7 @@ import type {
   ParseProgressCallback,
   PlotRing,
   PlotSurfaceId,
+  RoadsideStopRecord,
   SaveReader,
   TerrainData,
   TownBlock,
@@ -648,13 +649,82 @@ export async function collectSave(
   if (simplified) warnings.push('建筑将以简化图形显示');
   const day = U(20), date = day > 2300000 && day < 2600000 ? julianDate(day) : null;
   let routingFacts: ParsedMap['routingFacts'];
+  const roadsideStops: RoadsideStopRecord[] = [];
   if (ents && names) {
     progress('正在采集站台、线路和车辆记录', .96);
     try {
       const {collectLineFacts} = await import('./routing/lines.js');
       const counts = typeCounts(ents);
       routingFacts = collectLineFacts({version, streetPairs, counts, positions, railSignals, ents, names, size, hits, U, F, B,
-        centers: ids => townBoxes(ents, names, ids)}) ?? undefined;
+        centers: ids => townBoxes(ents, names, ids),
+        onStationCatchments: entries => {
+          const stationFacs = fac.filter(f => localResourcePath(f.path).startsWith('stations/'));
+          // Match StationGroups 1-to-1 to station FacilityRecords so roadside bus/tram stops
+          // (which have no FacilityRecord) never leak their 160 m catchment circles into nearby
+          // rail/cargo stations, and instead are emitted as first-class peer roadsideStops.
+          const candidates: { entry: typeof entries[number]; fac: FacilityRecord; dist: number; bothNamed: boolean }[] = [];
+          const entryPos = new Map<typeof entries[number], [number, number]>();
+          for (const entry of entries) {
+            let ax = entry.pos?.[0] ?? 0, ay = entry.pos?.[1] ?? 0;
+            if (!entry.pos) {
+              if (!entry.circles.length) continue;
+              for (const [cx, cy] of entry.circles) { ax += cx; ay += cy; }
+              ax /= entry.circles.length; ay /= entry.circles.length;
+            }
+            entryPos.set(entry, [ax, ay]);
+            const entryName = entry.name?.trim() || '';
+            for (const f of stationFacs) {
+              const facName = f.name?.trim() || '';
+              const bothNamed = Boolean(entryName && facName);
+              if (bothNamed && entryName !== facName) continue;
+              let minD = Math.hypot(f.x - ax, f.y - ay);
+              for (const [cx, cy] of entry.circles) {
+                const d = Math.hypot(f.x - cx, f.y - cy);
+                if (d < minD) minD = d;
+              }
+              // Named exact matches allow up to 180 m (large modular rail/harbor stations whose
+              // construction anchor is offset from platform/building circles); unnamed fallbacks
+              // require tight co-location (<= 25 m).
+              const limit = bothNamed ? 180 : 25;
+              if (minD > limit) continue;
+              candidates.push({ entry, fac: f, dist: minD, bothNamed });
+            }
+          }
+          candidates.sort((a, b) => Number(b.bothNamed) - Number(a.bothNamed) || a.dist - b.dist);
+          const usedEntry = new Set<typeof entries[number]>();
+          const usedFac = new Set<FacilityRecord>();
+          for (const { entry, fac: target } of candidates) {
+            if (usedEntry.has(entry) || usedFac.has(target)) continue;
+            usedEntry.add(entry);
+            usedFac.add(target);
+            if (!entry.circles.length) continue;
+            const list = (target.catchment ??= []);
+            for (const [cx, cy, cr] of entry.circles) {
+              if (!list.some(([x, y, r]) => Math.abs(x - cx) < 1 && Math.abs(y - cy) < 1 && Math.abs(r - cr) < 1)) {
+                list.push([cx, cy, cr]);
+              }
+            }
+          }
+          for (const entry of entries) {
+            if (usedEntry.has(entry)) continue;
+            const pos = entryPos.get(entry);
+            if (!pos || !Number.isFinite(pos[0]) || !Number.isFinite(pos[1])) continue;
+            const circles: [number, number, number][] = [];
+            for (const [cx, cy, cr] of entry.circles) {
+              if (!circles.some(([x, y, r]) => Math.abs(x - cx) < 1 && Math.abs(y - cy) < 1 && Math.abs(r - cr) < 1)) {
+                circles.push([cx, cy, cr]);
+              }
+            }
+            roadsideStops.push({
+              id: entry.groupId,
+              name: entry.name || '',
+              x: Math.round(pos[0] * 10) / 10,
+              y: Math.round(pos[1] * 10) / 10,
+              ...(circles.length && { catchment: circles }),
+            });
+          }
+        },
+      }) ?? undefined;
     } catch (err) {
       if (err instanceof StoreError) throw err;
       console.warn('读取线路失败', err);
@@ -672,6 +742,7 @@ export async function collectSave(
     roadNodes,
     crossings,
     fac,
+    ...(roadsideStops.length && { roadsideStops }),
     cities,
     townBlocks,
     models,

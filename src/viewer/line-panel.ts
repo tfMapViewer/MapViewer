@@ -38,13 +38,21 @@ type CardState =
   | { kind: 'hub'; hub: StationHub; lines: RouteLine[]; wx: number; wy: number }
   | { kind: 'lines'; title: string; lines: RouteLine[]; wx: number; wy: number };
 
+export interface StationLookupTarget {
+  id?: number | string;
+  name?: string;
+  pos?: [number, number];
+}
+
 export interface LinePanelController {
   setRoutes(doc: RouteDocument | undefined): void;
   handlePick(hit: LinePickResult): void;
   handleHover(hover: LineHoverResult | null): void;
   repositionCard(): void;
   openForStation(stationIdOrName: number | string, fallbackName?: string, pos?: [number, number]): boolean;
+  openForPlace(placeName: string, stations: StationLookupTarget[]): boolean;
   linesForStation(stationIdOrName: number | string, fallbackName?: string, pos?: [number, number]): RouteLine[];
+  linesForStations(stations: StationLookupTarget[]): RouteLine[];
   collapse(): void;
   handleEscape(): boolean;
   clearTransient(): void;
@@ -115,8 +123,8 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
   let sortBy: SortKey = 'default';
   let drawerOpen = false;
   let search = '';
-  let stationFilterId: number | null = null;
-  let stationFilterName = '';
+  let stationFilterIds: Set<number> | null = null;
+  let stationFilterLabel = '';
   let overlapMode: LineOverlapMode = 'focus';
   let selectedLineId: number | null = null;
   let pinnedLineIds = new Set<number>();
@@ -139,12 +147,13 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
       linePrimaryModeById.set(line.id, lineModeKeys(line)[0] || 'unknown');
       const seenStop = new Set<number>();
       for (const stop of line.stops) {
-        if (!stopGroupAnchorById.has(stop.id)) {
+        const existingAnchor = stopGroupAnchorById.get(stop.id);
+        if (!existingAnchor || !existingAnchor.pos) {
           const pos: [number, number] | null =
             stop.x !== undefined && stop.y !== undefined && Number.isFinite(stop.x) && Number.isFinite(stop.y)
               ? [stop.x, stop.y]
               : stopPosition(stop);
-          stopGroupAnchorById.set(stop.id, { stop, pos });
+          if (!existingAnchor || pos) stopGroupAnchorById.set(stop.id, { stop, pos });
         }
         if (!seenStop.has(stop.id)) {
           seenStop.add(stop.id);
@@ -172,7 +181,7 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
         }
         if (!matched) return false;
       }
-      if (stationFilterId !== null && !line.stops.some(s => s.id === stationFilterId)) return false;
+      if (stationFilterIds !== null && !line.stops.some(s => stationFilterIds!.has(s.id))) return false;
       if (q) {
         const hitName = (line.name || '').toLowerCase().includes(q) || String(line.id).includes(q);
         const hitStop = line.stops.some(s => (s.name || '').toLowerCase().includes(q));
@@ -226,7 +235,7 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
       pinnedLineIds: new Set(pinnedLineIds),
       hoverLineId,
       activeStopIndex,
-      stationFilterId,
+      stationFilterId: stationFilterIds?.size === 1 ? [...stationFilterIds][0] : null,
       dimMap: optDim.checked,
       foldLocalBus: optFoldBus.checked,
       showHubCounts: optHubs.checked,
@@ -494,8 +503,8 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
             type: 'button',
             class: 'btn sm active',
             onclick: () => {
-              stationFilterId = currentCard.hub.id;
-              stationFilterName = currentCard.hub.name;
+              stationFilterIds = new Set([currentCard.hub.id]);
+              stationFilterLabel = ui(`仅看经停：${currentCard.hub.name}`, `Stopping at: ${currentCard.hub.name}`);
               filterDirty = true;
               openDrawer();
               card = null;
@@ -596,9 +605,9 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
     drawer.hidden = !drawerOpen || allLines.length === 0;
     drawer.inert = drawer.hidden;
     searchClearBtn.hidden = !search;
-    stationFilterBar.hidden = stationFilterId === null;
-    if (stationFilterId !== null) {
-      stationFilterText.textContent = ui(`仅看经停：${stationFilterName}`, `Stopping at: ${stationFilterName}`);
+    stationFilterBar.hidden = stationFilterIds === null;
+    if (stationFilterIds !== null) {
+      stationFilterText.textContent = stationFilterLabel;
     }
 
     renderDockButton();
@@ -665,8 +674,8 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
     renderAll();
   };
   stationFilterClear.onclick = () => {
-    stationFilterId = null;
-    stationFilterName = '';
+    stationFilterIds = null;
+    stationFilterLabel = '';
     filterDirty = true;
     renderAll();
   };
@@ -723,7 +732,11 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
       if (lines?.length) candidates.push({ stop: anchor.stop, pos: anchor.pos, lines });
     }
     if (!candidates.length) return null;
-    if (candidates.length === 1) return { stop: candidates[0].stop, lines: candidates[0].lines };
+    if (candidates.length === 1) {
+      const only = candidates[0];
+      if (pos && only.pos && Math.hypot(only.pos[0] - pos[0], only.pos[1] - pos[1]) > 250) return null;
+      return { stop: only.stop, lines: only.lines };
+    }
     if (!pos) return null;
     let best: (typeof candidates)[number] | null = null;
     let bestDist = Infinity;
@@ -739,12 +752,36 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
         secondDist = d;
       }
     }
-    if (!best || bestDist === secondDist) return null;
+    if (!best || bestDist === secondDist || bestDist > 250) return null;
     return { stop: best.stop, lines: best.lines };
   }
 
   function linesForStation(stationIdOrName: number | string, fallbackName?: string, pos?: [number, number]): RouteLine[] {
     return findStationMatch(stationIdOrName, fallbackName, pos)?.lines ?? [];
+  }
+
+  function matchStations(stations: StationLookupTarget[]): { stopIds: Set<number>; lines: RouteLine[] } {
+    const stopIds = new Set<number>();
+    const seenLine = new Set<number>();
+    const lines: RouteLine[] = [];
+    for (const s of stations) {
+      const key = s.id ?? s.name;
+      if (key === undefined || key === '') continue;
+      const match = findStationMatch(key, s.name, s.pos);
+      if (!match) continue;
+      stopIds.add(match.stop.id);
+      for (const line of match.lines) {
+        if (!seenLine.has(line.id)) {
+          seenLine.add(line.id);
+          lines.push(line);
+        }
+      }
+    }
+    return { stopIds, lines };
+  }
+
+  function linesForStations(stations: StationLookupTarget[]): RouteLine[] {
+    return matchStations(stations).lines;
   }
 
   return {
@@ -756,8 +793,8 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
       drawerOpen = false;
       search = '';
       searchInput.value = '';
-      stationFilterId = null;
-      stationFilterName = '';
+      stationFilterIds = null;
+      stationFilterLabel = '';
       overlapMode = 'focus';
       selectedLineId = null;
       pinnedLineIds = new Set();
@@ -798,8 +835,20 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
     openForStation(stationIdOrName: number | string, fallbackName?: string, pos?: [number, number]): boolean {
       const match = findStationMatch(stationIdOrName, fallbackName, pos);
       if (!match) return false;
-      stationFilterId = match.stop.id;
-      stationFilterName = match.stop.name || unnamedStop();
+      const name = match.stop.name || unnamedStop();
+      stationFilterIds = new Set([match.stop.id]);
+      stationFilterLabel = ui(`仅看经停：${name}`, `Stopping at: ${name}`);
+      filterDirty = true;
+      openDrawer();
+      renderAll();
+      return true;
+    },
+
+    openForPlace(placeName: string, stations: StationLookupTarget[]): boolean {
+      const { stopIds, lines } = matchStations(stations);
+      if (!stopIds.size || !lines.length) return false;
+      stationFilterIds = stopIds;
+      stationFilterLabel = ui(`相关线路：${placeName}`, `Lines for: ${placeName}`);
       filterDirty = true;
       openDrawer();
       renderAll();
@@ -807,6 +856,7 @@ export function createLinePanel(view: MapView, { closePopovers }: { closePopover
     },
 
     linesForStation,
+    linesForStations,
 
     collapse,
 

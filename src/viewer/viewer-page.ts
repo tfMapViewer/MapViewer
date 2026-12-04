@@ -30,7 +30,18 @@ import { menuAssets, infrastructureLabel } from './infrastructure.ts';
 import { climates } from './climates.ts';
 import { loadResourceLanguage } from './resource-names.ts';
 import { createLinePanel } from './line-panel.ts';
-import type { LinePanelController } from './line-panel.ts';
+import type { LinePanelController, StationLookupTarget } from './line-panel.ts';
+import { buildPlaceDirectory, placeDisplayName } from './place-directory.ts';
+import type {
+  PlaceCityEntry,
+  PlaceDirectory,
+  PlaceIndustryEntry,
+  PlaceIndustryStationLink,
+  PlaceStationEntry,
+  PlaceStationMode,
+  PlaceTab,
+  PlaceWarehouseEntry,
+} from './place-directory.ts';
 import {
   DEFAULT_ANNOTATION_MODES,
   MapView,
@@ -45,6 +56,10 @@ import type {
   AnnotationVisibility,
   MapFraming,
   MapPoint,
+  RelationLink,
+  RelationNode,
+  RelationOverlay,
+  RelationPlotHighlight,
 } from './map-view.ts';
 import { decodeMap, encodeMap, summarize, PAYLOAD_FORMAT } from '../shared/mapdata.ts';
 import type {
@@ -230,7 +245,12 @@ export function createViewerController(host: ViewerHost): ViewerController {
   });
 
   void dictionaryReady.then(dictionary => {
-    if (dictionary) view.setDictionary(dictionary);
+    if (!dictionary) return;
+    view.setDictionary(dictionary);
+    if (view.map) {
+      rebuildPlaceDirectory();
+      renderPlacesPanel();
+    }
   });
 
   if (window.__tf3EnableBench === true) {
@@ -244,38 +264,339 @@ export function createViewerController(host: ViewerHost): ViewerController {
           view.map.routes = doc;
         }
         linePanel?.setRoutes(doc);
+        if (view.map) {
+          rebuildPlaceDirectory();
+          if (placeTab === 'extra' && placeDirectory.cities.length) placeTab = 'city';
+          renderPlacesPanel();
+        }
       },
     };
+  }
+
+  function stationTargets(stations: PlaceStationEntry[]): StationLookupTarget[] {
+    return stations.map(s => ({
+      id: s.point.entityId,
+      name: s.point.name,
+      pos: [s.point.x, s.point.y],
+    }));
+  }
+
+  function pointWorldPos(p: MapPoint): [number, number] {
+    const pos = p.warehouseSite || p;
+    return [pos.x, pos.y];
+  }
+
+  function buildRelationOverlay(p: MapPoint | null): RelationOverlay | null {
+    if (!p || p.depth != null) return null;
+    const idx = view.points.indexOf(p);
+    if (idx < 0) return null;
+    const links: RelationLink[] = [];
+    const seenLink = new Set<string>();
+    const addLink = (from: [number, number], to: [number, number], kind: RelationLink['kind']): void => {
+      const a = `${Math.round(from[0])},${Math.round(from[1])}`;
+      const b = `${Math.round(to[0])},${Math.round(to[1])}`;
+      const key = `${kind}:${a < b ? a + '|' + b : b + '|' + a}`;
+      if (seenLink.has(key)) return;
+      seenLink.add(key);
+      links.push({ from, to, kind });
+    };
+    const nodes: RelationNode[] = [];
+    const seenNode = new Set<number>();
+    const addNode = (index: number, role: RelationNode['role']): void => {
+      if (seenNode.has(index)) return;
+      const pt = view.points[index];
+      if (!pt) return;
+      seenNode.add(index);
+      const [x, y] = pointWorldPos(pt);
+      nodes.push({ x, y, role });
+    };
+    const plotHighlights: RelationPlotHighlight[] = [];
+    const seenPlot = new Set<number>();
+    const addPlotHighlight = (index: number, kind: RelationPlotHighlight['kind']): void => {
+      if (seenPlot.has(index)) return;
+      const pt = view.points[index];
+      if (!pt?.plots?.length) return;
+      seenPlot.add(index);
+      plotHighlights.push({ plots: pt.plots, kind });
+    };
+
+    const ind = placeIndustryByIndex.get(idx);
+    if (ind) {
+      const indPos = pointWorldPos(ind.point);
+      addNode(ind.index, 'anchor');
+      addPlotHighlight(ind.index, 'direct');
+      for (const l of ind.directStations) {
+        if (l.evidence === 'catchment') {
+          addNode(l.station.index, 'direct');
+          addLink(indPos, pointWorldPos(l.station.point), 'direct');
+        }
+      }
+      for (const l of ind.transferStations) {
+        const whIdx = l.viaWarehouseIndex !== undefined && l.station.warehouseIndices.includes(l.viaWarehouseIndex)
+          ? l.viaWarehouseIndex
+          : undefined;
+        if (!l.viaShuttle && whIdx === undefined) continue;
+        addNode(l.station.index, 'transfer');
+        const wh = whIdx !== undefined ? placeWarehouseByIndex.get(whIdx) : undefined;
+        if (wh) {
+          const whPos = pointWorldPos(wh.point);
+          addNode(wh.index, 'warehouse');
+          addPlotHighlight(wh.index, 'warehouse');
+          addLink(indPos, whPos, 'transfer');
+          addLink(whPos, pointWorldPos(l.station.point), 'warehouse');
+        } else {
+          addLink(indPos, pointWorldPos(l.station.point), 'transfer');
+        }
+      }
+      return links.length ? { links, nodes, plotHighlights: plotHighlights.length ? plotHighlights : undefined } : null;
+    }
+
+    const wh = placeWarehouseByIndex.get(idx);
+    if (wh) {
+      const whPos = pointWorldPos(wh.point);
+      addNode(wh.index, 'anchor');
+      addPlotHighlight(wh.index, 'warehouse');
+      for (const s of wh.directStations) {
+        addNode(s.index, 'direct');
+        addLink(whPos, pointWorldPos(s.point), 'warehouse');
+      }
+      if (wh.directStations.length) {
+        for (const candidate of placeDirectory.industries) {
+          if (candidate.transferStations.some(l => l.viaWarehouseIndex === wh.index && l.station.warehouseIndices.includes(wh.index))) {
+            addNode(candidate.index, 'transfer');
+            addLink(whPos, pointWorldPos(candidate.point), 'transfer');
+          }
+        }
+      }
+      return links.length ? { links, nodes, plotHighlights: plotHighlights.length ? plotHighlights : undefined } : null;
+    }
+
+    const st = placeStationByIndex.get(idx);
+    if (st) {
+      const stPos = pointWorldPos(st.point);
+      addNode(st.index, 'anchor');
+      for (const indIdx of st.directIndustryIndices) {
+        if (st.directIndustryEvidence[indIdx] !== 'catchment') continue;
+        const target = placeIndustryByIndex.get(indIdx);
+        if (!target) continue;
+        addNode(target.index, 'direct');
+        addPlotHighlight(target.index, 'direct');
+        addLink(stPos, pointWorldPos(target.point), 'direct');
+      }
+      for (const whIdx of st.warehouseIndices) {
+        const target = placeWarehouseByIndex.get(whIdx);
+        if (!target) continue;
+        addNode(target.index, 'warehouse');
+        addPlotHighlight(target.index, 'warehouse');
+        addLink(stPos, pointWorldPos(target.point), 'warehouse');
+      }
+      for (const indIdx of st.transferIndustryIndices) {
+        const target = placeIndustryByIndex.get(indIdx);
+        if (!target) continue;
+        const link = target.transferStations.find(l => l.station.index === st.index);
+        const hasCatchmentWh = link?.viaWarehouseIndex !== undefined && st.warehouseIndices.includes(link.viaWarehouseIndex);
+        if (!link?.viaShuttle && !hasCatchmentWh) continue;
+        addNode(target.index, 'transfer');
+        addLink(stPos, pointWorldPos(target.point), 'transfer');
+      }
+      const catchments = st.point.catchment?.length ? st.point.catchment : undefined;
+      if (links.length || catchments?.length) {
+        return { links, nodes, catchments, plotHighlights: plotHighlights.length ? plotHighlights : undefined };
+      }
+      return null;
+    }
+
+    const city = placeCityByIndex.get(idx);
+    if (city && city.stations.length) {
+      addNode(city.index, 'anchor');
+      for (const s of city.stations) addNode(s.index, 'direct');
+      return { links, nodes };
+    }
+
+    return null;
+  }
+
+  function openPlacesFor(tab: PlaceTab, masterKey: string): void {
+    placeTab = tab;
+    placeQuery = '';
+    placesSearch.value = '';
+    placeCityFilter = 'all';
+    placeIndustryFilter = 'all';
+    placeIndustryType = '';
+    placeMasterKey = masterKey;
+    linePanel?.collapse();
+    placesMenu.open = true;
+    renderPlacesPanel();
+    placesMaster.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
   }
 
   function showInfo(p: MapPoint | null): void {
     const info = $('#info');
     clearTimeout(infoTimer);
-    if (!p) { info.textContent = ''; return; }
+    if (!p) {
+      info.textContent = '';
+      placeActiveIndex = null;
+      view.setRelationOverlay(null);
+      if (placesMenu.open) renderPlacesPanel();
+      return;
+    }
     const coordinates = ui(`坐标 (${Math.round(p.x)}, ${Math.round(p.y)}) 米`, `Coordinates (${Math.round(p.x)}, ${Math.round(p.y)}) m`);
     if (p.depth != null) {
+      placeActiveIndex = null;
+      view.setRelationOverlay(null);
+      if (placesMenu.open && placeMasterKey) selectPlaceMaster(placeMasterKey);
       info.textContent = ui(`水深约 ${p.depth.toFixed(1)} 米 · ${coordinates}`, `Water depth approx. ${p.depth.toFixed(1)} m · ${coordinates}`);
       return;
     }
+    const idx = view.points.indexOf(p);
+    placeActiveIndex = idx >= 0 ? idx : null;
+    view.setRelationOverlay(buildRelationOverlay(p));
+    if (placesMenu.open && placeMasterKey) selectPlaceMaster(placeMasterKey);
+
     const kind = p.city
       ? ui('城市', 'City') + (p.buildings ? ui(` · ${p.buildings} 栋建筑`, ` · ${p.buildings} ${p.buildings === 1 ? 'building' : 'buildings'}`) : '')
       : facilityKind(p);
     const summary = [...new Set([p.name, p.missionName, p.typeName, kind, coordinates].filter(Boolean))].join(' · ');
-    const lookupKey = !p.city ? (p.entityId ?? p.name) : undefined;
-    const pos: [number, number] = [p.x, p.y];
-    const matchingLines = lookupKey ? (linePanel?.linesForStation(lookupKey, p.name, pos) ?? []) : [];
-    if (matchingLines.length) {
+    const chips: HTMLElement[] = [];
+
+    const makeChip = (label: string, onClick: () => void, extraClass = ''): HTMLElement => h(
+      'button',
+      {
+        type: 'button',
+        class: ('btn info-chip ' + extraClass).trim(),
+        onclick: onClick,
+      },
+      label,
+    );
+
+    if (idx >= 0) {
+      const st = placeStationByIndex.get(idx);
+      if (st) {
+        if (st.townIndex !== null) {
+          const city = placeCityByIndex.get(st.townIndex);
+          if (city) {
+            chips.push(makeChip(ui(`属 ${city.point.name}`, `In ${city.point.name}`), () => focusPlacePoint(city.index)));
+          }
+        }
+        const indIds: [number, 'catchment' | 'nearby' | 'transfer'][] = [
+          ...st.directIndustryIndices.map(i => [i, st.directIndustryEvidence[i] || 'nearby'] as [number, 'catchment' | 'nearby' | 'transfer']),
+          ...st.transferIndustryIndices.map(i => [i, 'transfer'] as [number, 'catchment' | 'nearby' | 'transfer']),
+        ];
+        for (const [indIdx, rel] of indIds.slice(0, 2)) {
+          const ind = placeIndustryByIndex.get(indIdx);
+          if (!ind) continue;
+          const label = rel === 'catchment'
+            ? ui(`服务 ${placeDisplayName(ind.point)}`, `Serves ${placeDisplayName(ind.point)}`)
+            : rel === 'nearby'
+              ? ui(`附近 ${placeDisplayName(ind.point)}`, `Nearby: ${placeDisplayName(ind.point)}`)
+              : ui(`中转 ${placeDisplayName(ind.point)}`, `Via transfer: ${placeDisplayName(ind.point)}`);
+          chips.push(makeChip(label, () => focusPlacePoint(ind.index), rel === 'catchment' ? 'direct' : rel));
+        }
+        const whIds = st.warehouseIndices.length ? st.warehouseIndices : st.nearbyWarehouseIndices;
+        const whIsCatchment = st.warehouseIndices.length > 0;
+        if (whIds.length) {
+          const whEntries = whIds
+            .map(wi => placeWarehouseByIndex.get(wi))
+            .filter((w): w is PlaceWarehouseEntry => Boolean(w));
+          const shown = whEntries.slice(0, 2);
+          const dupNames = shown.length === 2 && placeDisplayName(shown[0].point) === placeDisplayName(shown[1].point);
+          for (let wi = 0; wi < shown.length; wi++) {
+            const wh = shown[wi];
+            const baseName = placeDisplayName(wh.point) + (dupNames ? ` #${wi + 1}` : '');
+            const label = whIsCatchment
+              ? ui(`覆盖 ${baseName}`, `In range: ${baseName}`)
+              : ui(`附近 ${baseName}`, `Nearby: ${baseName}`);
+            chips.push(makeChip(label, () => focusPlacePoint(wh.index), whIsCatchment ? 'warehouse' : 'nearby'));
+          }
+          if (whEntries.length > 2) {
+            chips.push(makeChip(
+              ui(`全部 ${whEntries.length} 座仓库`, `All ${whEntries.length} warehouses`),
+              () => openPlacesFor('extra', 'extra:warehouses'),
+              whIsCatchment ? 'warehouse' : 'nearby',
+            ));
+          }
+        }
+        const lookupKey = p.entityId ?? p.name;
+        const pos: [number, number] = [p.x, p.y];
+        const matchingLines = linePanel?.linesForStation(lookupKey, p.name, pos) ?? [];
+        if (matchingLines.length) {
+          chips.push(makeChip(ui(`途经线路（${matchingLines.length}）`, `Lines (${matchingLines.length})`), () => {
+            linePanel?.openForStation(lookupKey, p.name, pos);
+          }, 'info-line-btn'));
+        }
+      } else if (placeIndustryByIndex.has(idx)) {
+        const ind = placeIndustryByIndex.get(idx)!;
+        const previewLinks = [...ind.directStations, ...ind.transferStations].slice(0, 2);
+        for (const l of previewLinks) {
+          const label = l.relation === 'direct'
+            ? (l.evidence === 'catchment'
+                ? ui(`覆盖 ${placeDisplayName(l.station.point)}`, `In range: ${placeDisplayName(l.station.point)}`)
+                : ui(`附近 ${placeDisplayName(l.station.point)}`, `Nearby: ${placeDisplayName(l.station.point)}`))
+            : ui(`中转 ${placeDisplayName(l.station.point)}`, `Transfer: ${placeDisplayName(l.station.point)}`);
+          const cls = l.relation === 'direct' ? (l.evidence === 'catchment' ? 'direct' : 'nearby') : 'transfer';
+          chips.push(makeChip(label, () => focusPlacePoint(l.station.index), cls));
+        }
+        if (ind.stations.length > 2) {
+          chips.push(makeChip(ui(`全部 ${ind.stations.length} 站`, `All ${ind.stations.length} stations`), () => openPlacesFor('industry', 'industry:' + ind.index)));
+        }
+        const indLines = linePanel?.linesForStations(stationTargets(ind.stations)) ?? [];
+        if (indLines.length) {
+          chips.push(makeChip(ui(`相关线路（${indLines.length}）`, `Lines (${indLines.length})`), () => {
+            linePanel?.openForPlace(placeDisplayName(ind.point), stationTargets(ind.stations));
+          }, 'info-line-btn'));
+        }
+      } else if (placeCityByIndex.has(idx)) {
+        const city = placeCityByIndex.get(idx)!;
+        if (city.stations.length) {
+          chips.push(makeChip(
+            ui(`${city.stations.length} 座车站`, `${city.stations.length} ${city.stations.length === 1 ? 'station' : 'stations'}`),
+            () => openPlacesFor('city', 'city:' + city.index),
+            'direct',
+          ));
+        }
+        const cityLines = linePanel?.linesForStations(stationTargets(city.stations)) ?? [];
+        if (cityLines.length) {
+          chips.push(makeChip(ui(`相关线路（${cityLines.length}）`, `Lines (${cityLines.length})`), () => {
+            linePanel?.openForPlace(city.point.name, stationTargets(city.stations));
+          }, 'info-line-btn'));
+        }
+      } else if (placeWarehouseByIndex.has(idx)) {
+        const wh = placeWarehouseByIndex.get(idx)!;
+        const preview = [
+          ...wh.directStations.map(s => ({ s, kind: 'warehouse' as const })),
+          ...wh.nearbyStations.map(s => ({ s, kind: 'nearby' as const })),
+        ].slice(0, 2);
+        for (const { s, kind } of preview) {
+          const label = kind === 'warehouse'
+            ? ui(`覆盖 ${placeDisplayName(s.point)}`, `In range: ${placeDisplayName(s.point)}`)
+            : ui(`附近 ${placeDisplayName(s.point)}`, `Nearby: ${placeDisplayName(s.point)}`);
+          chips.push(makeChip(label, () => focusPlacePoint(s.index), kind));
+        }
+        if (wh.stations.length > 2) {
+          chips.push(makeChip(ui(`全部 ${wh.stations.length} 站`, `All ${wh.stations.length} stations`), () => openPlacesFor('extra', 'extra:warehouses')));
+        }
+        const whLines = linePanel?.linesForStations(stationTargets(wh.stations)) ?? [];
+        if (whLines.length) {
+          chips.push(makeChip(ui(`相关线路（${whLines.length}）`, `Lines (${whLines.length})`), () => {
+            linePanel?.openForPlace(placeDisplayName(wh.point), stationTargets(wh.stations));
+          }, 'info-line-btn'));
+        }
+      } else {
+        const lookupKey = !p.city ? (p.entityId ?? p.name) : undefined;
+        const pos: [number, number] = [p.x, p.y];
+        const matchingLines = lookupKey ? (linePanel?.linesForStation(lookupKey, p.name, pos) ?? []) : [];
+        if (matchingLines.length) {
+          chips.push(makeChip(ui(`途经线路（${matchingLines.length}）`, `Lines (${matchingLines.length})`), () => {
+            linePanel?.openForStation(lookupKey!, p.name, pos);
+          }, 'info-line-btn'));
+        }
+      }
+    }
+
+    if (chips.length) {
       info.replaceChildren(
-        summary,
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'btn info-line-btn',
-            onclick: () => { linePanel?.openForStation(lookupKey!, p.name, pos); },
-          },
-          ui(`途经线路（${matchingLines.length}）`, `Lines (${matchingLines.length})`),
-        ),
+        h('span', { class: 'info-summary' }, summary),
+        h('span', { class: 'info-chips' }, ...chips),
       );
       return;
     }
@@ -390,12 +711,53 @@ export function createViewerController(host: ViewerHost): ViewerController {
   const industryKindSelect = $<HTMLSelectElement>('#industryKind');
   industryKindSelect.onchange = () => { if (industryKindSelect.value) layerBox('industry').checked = true; view.draw(); };
 
-  const placesSelect = $<HTMLSelectElement>('#places');
-  placesSelect.onchange = () => {
-    if (!placesSelect.value) return;
-    const p = view.points[+placesSelect.value];
+  const placesMenu = $<HTMLDetailsElement>('#places-menu');
+  const placesSummary = $('#places');
+  const placesSearch = $<HTMLInputElement>('#places-search');
+  const placesSearchClear = $<HTMLButtonElement>('#places-search-clear');
+  const placesTabs = $$<HTMLButtonElement>('[data-places-tab]');
+  const placesFilters = $('#places-filters');
+  const placesMaster = $('#places-master');
+  const placesDetail = $('#places-detail');
+
+  let placeDirectory: PlaceDirectory = { cities: [], industries: [], standaloneStations: [], warehouses: [], others: [] };
+  let placeCityByIndex = new Map<number, PlaceCityEntry>();
+  let placeIndustryByIndex = new Map<number, PlaceIndustryEntry>();
+  let placeStationByIndex = new Map<number, PlaceStationEntry>();
+  let placeWarehouseByIndex = new Map<number, PlaceWarehouseEntry>();
+  let placeTab: PlaceTab = 'city';
+  let placeCityFilter: 'all' | 'served' | 'rail' | 'water' | 'air' = 'all';
+  let placeIndustryFilter: 'all' | 'served' | 'unserved' = 'all';
+  let placeIndustryType = '';
+  let placeMasterKey: string | null = null;
+  let placeActiveIndex: number | null = null;
+  let placeQuery = '';
+  let placeMasterKeys: { key: string; focusIndex?: number }[] = [];
+  let placeDetailRenderers = new Map<string, () => HTMLElement[]>();
+
+  function selectPlaceMaster(key: string): void {
+    placeMasterKey = key;
+    for (const el of placesMaster.querySelectorAll<HTMLElement>('[data-master-key]')) {
+      el.setAttribute('aria-selected', String(el.dataset.masterKey === key));
+    }
+    const renderDetail = placeDetailRenderers.get(key);
+    placesDetail.replaceChildren(
+      ...(renderDetail ? renderDetail() : [h('div', { class: 'places-empty' }, ui('没有可显示的地点', 'No places to show'))]),
+    );
+  }
+
+  const MODE_META: Record<PlaceStationMode, { badge: string; label: string }> = {
+    rail: { badge: ui('铁', 'R'), label: ui('铁路', 'Rail') },
+    road: { badge: ui('公', 'B'), label: ui('公路车站', 'Road stations') },
+    water: { badge: ui('港', 'W'), label: ui('水运', 'Water') },
+    air: { badge: ui('航', 'A'), label: ui('航空', 'Air') },
+    stop: { badge: ui('牌', 'S'), label: ui('路边站牌', 'Roadside stops') },
+  };
+  const MODE_SEQUENCE: readonly PlaceStationMode[] = ['rail', 'water', 'air', 'road', 'stop'];
+
+  function focusPlacePoint(index: number): void {
+    const p = view.points[index];
     if (!p) return;
-    activatePlaces();
     if (p.industry) {
       industryKindSelect.value = '';
       layerBox('industry').checked = true;
@@ -403,28 +765,749 @@ export function createViewerController(host: ViewerHost): ViewerController {
       const layer = p.landmark ? 'landmarks' : p.warehouse ? 'infra' : 'fac';
       layerBox(layer).checked = true;
     }
-    view.focus(p); showInfo(p);
-    placesSelect.selectedIndex = 0;
+    placeActiveIndex = index;
+    view.focus(p);
+    showInfo(p);
+  }
+
+  function rebuildPlaceDirectory(): void {
+    placeDirectory = buildPlaceDirectory(view.points, {
+      locale,
+      townBlocks: view.map?.townBlocks,
+      routes: view.map?.routes,
+      lineCount: p => {
+        const key = p.entityId ?? p.name;
+        return linePanel?.linesForStation(key, p.name, [p.x, p.y]).length ?? 0;
+      },
+    });
+    placeCityByIndex = new Map(placeDirectory.cities.map(c => [c.index, c]));
+    placeIndustryByIndex = new Map(placeDirectory.industries.map(i => [i.index, i]));
+    placeWarehouseByIndex = new Map(placeDirectory.warehouses.map(w => [w.index, w]));
+    placeStationByIndex = new Map<number, PlaceStationEntry>();
+    for (const c of placeDirectory.cities) for (const s of c.stations) placeStationByIndex.set(s.index, s);
+    for (const ind of placeDirectory.industries) for (const s of ind.stations) placeStationByIndex.set(s.index, s);
+    for (const wh of placeDirectory.warehouses) for (const s of wh.stations) placeStationByIndex.set(s.index, s);
+    for (const s of placeDirectory.standaloneStations) placeStationByIndex.set(s.index, s);
+  }
+
+  function renderModeBadges(stations: PlaceStationEntry[]): HTMLElement[] {
+    const counts: Partial<Record<PlaceStationMode, number>> = {};
+    for (const s of stations) counts[s.mode] = (counts[s.mode] || 0) + 1;
+    return MODE_SEQUENCE
+      .filter(mode => counts[mode])
+      .map(mode => {
+        const n = counts[mode]!;
+        const meta = MODE_META[mode];
+        return h(
+          'span',
+          {
+            class: `places-mode-badge ${mode}`,
+            title: ui(`${meta.label} ${n} 座`, `${meta.label}: ${n}`),
+          },
+          n > 1 ? `${meta.badge}${n}` : meta.badge,
+        );
+      });
+  }
+
+  function renderStationRow(s: PlaceStationEntry, extraSub?: string): HTMLElement {
+    const meta = MODE_META[s.mode];
+    const lineText = s.lines > 0 ? ui(`${s.lines} 线`, `${s.lines} ${s.lines === 1 ? 'line' : 'lines'}`) : '';
+    const whTag = !extraSub
+      ? (s.warehouseIndices.length > 0
+          ? ui('覆盖仓库', 'In-range wh.')
+          : s.nearbyWarehouseIndices.length > 0
+            ? ui('附近仓库', 'Nearby wh.')
+            : '')
+      : '';
+    const rightMeta = [lineText, whTag].filter(Boolean).join(' · ');
+    return h(
+      'button',
+      {
+        type: 'button',
+        class: 'places-row' + (placeActiveIndex === s.index ? ' active' : ''),
+        onclick: () => {
+          focusPlacePoint(s.index);
+          renderPlacesPanel();
+        },
+      },
+      h('span', { class: `places-mode-badge ${s.mode}` }, meta.badge),
+      extraSub
+        ? h(
+            'span',
+            { class: 'places-row-main' },
+            h('span', { class: 'places-row-name' }, placeDisplayName(s.point)),
+            h('span', { class: 'places-row-sub' }, extraSub),
+          )
+        : h('span', { class: 'places-row-name' }, placeDisplayName(s.point)),
+      h('span', { class: 'places-row-meta' }, rightMeta),
+    );
+  }
+
+  function renderTransferStationRow(link: PlaceIndustryStationLink): HTMLElement {
+    const reason = link.viaWarehouseName
+      ? ui(`经${link.viaWarehouseName}`, `via ${link.viaWarehouseName}`)
+      : link.viaShuttle
+        ? ui('经接驳线', 'via shuttle')
+        : ui('周边中转', 'nearby transfer');
+    return renderStationRow(link.station, reason);
+  }
+
+  function renderPlacesPanel(): void {
+    const q = placeQuery.trim().toLowerCase();
+    placesSearchClear.hidden = !placeQuery;
+    const hit = (text?: string | null): boolean => Boolean(text && text.toLowerCase().includes(q));
+    const hitStation = (s: PlaceStationEntry): boolean => (
+      !q
+      || hit(placeDisplayName(s.point))
+      || hit(s.point.typeName)
+      || hit(MODE_META[s.mode].label)
+    );
+
+    const queryCities = placeDirectory.cities.filter(c => !q || hit(c.point.name) || c.stations.some(hitStation));
+    const queryIndustries = placeDirectory.industries.filter(i => !q || hit(placeDisplayName(i.point)) || hit(i.typeLabel) || i.stations.some(hitStation));
+    const standalone = placeDirectory.standaloneStations.filter(hitStation);
+    const warehouses = placeDirectory.warehouses.filter(w => !q || hit(placeDisplayName(w.point)) || w.stations.some(hitStation));
+    const landmarks = placeDirectory.others.filter(o => o.kind === 'landmark' && (!q || hit(placeDisplayName(o.point)) || hit(facilityKind(o.point))));
+    const otherFacs = placeDirectory.others.filter(o => o.kind !== 'landmark' && o.kind !== 'warehouse' && (!q || hit(placeDisplayName(o.point)) || hit(o.point.typeName) || hit(facilityKind(o.point))));
+
+    const tabCounts: Record<PlaceTab, number> = {
+      city: queryCities.length,
+      industry: queryIndustries.length,
+      extra: standalone.length + warehouses.length + landmarks.length + otherFacs.length,
+    };
+    if (q && tabCounts[placeTab] === 0) {
+      if (tabCounts.city > 0) placeTab = 'city';
+      else if (tabCounts.industry > 0) placeTab = 'industry';
+      else if (tabCounts.extra > 0) placeTab = 'extra';
+    }
+
+    const tabLabels: Record<PlaceTab, string> = {
+      city: `${ui('城市', 'Cities')} ${tabCounts.city}`,
+      industry: `${ui('产业', 'Industries')} ${tabCounts.industry}`,
+      extra: `${ui('枢纽与设施', 'Hubs & other')} ${tabCounts.extra}`,
+    };
+    for (const tabBtn of placesTabs) {
+      const key = tabBtn.dataset.placesTab as PlaceTab;
+      tabBtn.textContent = tabLabels[key];
+      tabBtn.setAttribute('aria-selected', String(placeTab === key));
+    }
+
+    // Contextual quick filters for Cities / Industries.
+    if (placeTab === 'city' && placeDirectory.cities.length > 0) {
+      placesFilters.hidden = false;
+      const chipDefs: readonly [typeof placeCityFilter, string][] = [
+        ['all', ui('全部', 'All')],
+        ['served', ui('已通车', 'Served')],
+        ['rail', ui('铁路', 'Rail')],
+        ['water', ui('水运', 'Water')],
+        ['air', ui('航空', 'Air')],
+      ];
+      placesFilters.replaceChildren(...chipDefs.map(([value, label]) => h(
+        'button',
+        {
+          type: 'button',
+          class: 'places-chip',
+          'aria-pressed': String(placeCityFilter === value),
+          onclick: () => {
+            placeCityFilter = value;
+            placeMasterKey = null;
+            renderPlacesPanel();
+          },
+        },
+        label,
+      )));
+    } else if (placeTab === 'industry' && placeDirectory.industries.length > 0) {
+      placesFilters.hidden = false;
+      const chipDefs: readonly [typeof placeIndustryFilter, string][] = [
+        ['all', ui('全部', 'All')],
+        ['served', ui('已服务', 'Served')],
+        ['unserved', ui('待接站', 'Unserved')],
+      ];
+      const coll = new Intl.Collator(locale);
+      const typeOptions = [...new Set(placeDirectory.industries.map(i => i.typeLabel))].sort((a, b) => coll.compare(a, b));
+      const typeSelect = h(
+        'select',
+        {
+          class: 'places-type-select',
+          'aria-label': ui('筛选产业品类', 'Filter industry type'),
+          onchange: (e: Event) => {
+            placeIndustryType = (e.target as HTMLSelectElement).value;
+            placeMasterKey = null;
+            renderPlacesPanel();
+          },
+        },
+        h('option', { value: '' }, ui('全部品类', 'All types')),
+        ...typeOptions.map(label => h('option', { value: label }, label)),
+      ) as HTMLSelectElement;
+      if (typeOptions.includes(placeIndustryType)) typeSelect.value = placeIndustryType;
+      else placeIndustryType = '';
+      placesFilters.replaceChildren(
+        ...chipDefs.map(([value, label]) => h(
+          'button',
+          {
+            type: 'button',
+            class: 'places-chip',
+            'aria-pressed': String(placeIndustryFilter === value),
+            onclick: () => {
+              placeIndustryFilter = value;
+              placeMasterKey = null;
+              renderPlacesPanel();
+            },
+          },
+          label,
+        )),
+        typeSelect,
+      );
+    } else {
+      placesFilters.hidden = true;
+      placesFilters.replaceChildren();
+    }
+
+    const cities = queryCities.filter(c => {
+      if (placeCityFilter === 'served') return c.stations.some(s => s.lines > 0);
+      if (placeCityFilter === 'rail' || placeCityFilter === 'water' || placeCityFilter === 'air') {
+        return c.stations.some(s => s.mode === placeCityFilter);
+      }
+      return true;
+    });
+
+    const industries = queryIndustries.filter(i => {
+      if (placeIndustryFilter === 'served' && !i.stations.length) return false;
+      if (placeIndustryFilter === 'unserved' && i.stations.length > 0) return false;
+      if (placeIndustryType && i.typeLabel !== placeIndustryType) return false;
+      return true;
+    });
+
+    interface MasterOption {
+      key: string;
+      focusIndex?: number;
+      renderRow: () => HTMLElement;
+      renderDetail: () => HTMLElement[];
+    }
+    const options: MasterOption[] = [];
+
+    if (placeTab === 'city') {
+      for (const c of cities) {
+        const key = 'city:' + c.index;
+        const cityMatched = !q || hit(c.point.name);
+        const modeFiltered = (placeCityFilter === 'rail' || placeCityFilter === 'water' || placeCityFilter === 'air')
+          ? c.stations.filter(s => s.mode === placeCityFilter)
+          : c.stations;
+        const visibleStations = cityMatched ? modeFiltered : modeFiltered.filter(hitStation);
+        options.push({
+          key,
+          focusIndex: c.index,
+          renderRow: () => h(
+            'button',
+            {
+              type: 'button',
+              role: 'option',
+              class: 'places-master-item',
+              'data-master-key': key,
+              'aria-selected': String(placeMasterKey === key),
+              onclick: () => {
+                selectPlaceMaster(key);
+              },
+              ondblclick: () => {
+                selectPlaceMaster(key);
+                focusPlacePoint(c.index);
+              },
+            },
+            h(
+              'span',
+              { class: 'places-master-top' },
+              h('span', { class: 'places-master-name' }, c.point.name),
+              h('span', { class: 'places-master-count' }, ui(`${c.stations.length} 站`, `${c.stations.length} st`)),
+            ),
+            h(
+              'span',
+              { class: 'places-master-sub' },
+              c.point.buildings ? ui(`${c.point.buildings} 栋`, `${c.point.buildings} bldg`) : ui('城市', 'City'),
+              ...renderModeBadges(c.stations),
+            ),
+          ),
+          renderDetail: () => {
+            const cityLines = c.stations.length ? (linePanel?.linesForStations(stationTargets(c.stations)) ?? []) : [];
+            const head = h(
+              'div',
+              { class: 'places-detail-head' },
+              h(
+                'div',
+                {},
+                h('span', { class: 'places-detail-title' }, c.point.name),
+                h(
+                  'span',
+                  { class: 'places-detail-sub' },
+                  (c.point.buildings
+                    ? ui(`${c.point.buildings} 栋建筑 · `, `${c.point.buildings} ${c.point.buildings === 1 ? 'building' : 'buildings'} · `)
+                    : '')
+                    + ui(`${c.stations.length} 座车站`, `${c.stations.length} ${c.stations.length === 1 ? 'station' : 'stations'}`),
+                ),
+              ),
+              h(
+                'span',
+                { class: 'places-detail-actions' },
+                cityLines.length
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'btn sm places-lines-btn',
+                        onclick: () => {
+                          linePanel?.openForPlace(c.point.name, stationTargets(c.stations));
+                        },
+                      },
+                      ui(`线路（${cityLines.length}）`, `Lines (${cityLines.length})`),
+                    )
+                  : null,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn sm',
+                    onclick: () => {
+                      focusPlacePoint(c.index);
+                      renderPlacesPanel();
+                    },
+                  },
+                  ui('定位城心', 'Focus city'),
+                ),
+              ),
+            );
+            if (!visibleStations.length) {
+              return [head, h('div', { class: 'places-empty' }, ui('该城市附近暂无车站', 'No stations serving this city'))];
+            }
+            const groups = MODE_SEQUENCE
+              .map(mode => [mode, visibleStations.filter(s => s.mode === mode)] as const)
+              .filter(([, list]) => list.length > 0)
+              .map(([mode, list]) => h(
+                'div',
+                { class: 'places-detail-group' },
+                h('div', { class: 'places-detail-sec' }, ui(`${MODE_META[mode].label}（${list.length}）`, `${MODE_META[mode].label} (${list.length})`)),
+                ...list.map(s => renderStationRow(s)),
+              ));
+            return [head, ...groups];
+          },
+        });
+      }
+    } else if (placeTab === 'industry') {
+      for (const ind of industries) {
+        const key = 'industry:' + ind.index;
+        const name = placeDisplayName(ind.point);
+        const indMatched = !q || hit(name) || hit(ind.typeLabel);
+        const visibleDirect = indMatched ? ind.directStations : ind.directStations.filter(l => hitStation(l.station));
+        const visibleTransfer = indMatched ? ind.transferStations : ind.transferStations.filter(l => hitStation(l.station));
+        const hasDirect = ind.directStations.length > 0;
+        const hasTransfer = ind.transferStations.length > 0;
+        const statusClass = hasDirect ? 'served' : hasTransfer ? 'transfer' : 'unserved';
+        const statusText = hasDirect
+          ? ui('已接站', 'Served')
+          : hasTransfer
+            ? ui('中转接驳', 'Transfer')
+            : ui('待接站', 'No station');
+        options.push({
+          key,
+          focusIndex: ind.index,
+          renderRow: () => h(
+            'button',
+            {
+              type: 'button',
+              role: 'option',
+              class: 'places-master-item',
+              'data-master-key': key,
+              'aria-selected': String(placeMasterKey === key),
+              onclick: () => {
+                selectPlaceMaster(key);
+              },
+              ondblclick: () => {
+                selectPlaceMaster(key);
+                focusPlacePoint(ind.index);
+              },
+            },
+            h(
+              'span',
+              { class: 'places-master-top' },
+              h('span', { class: 'places-master-name' }, name),
+              ind.stations.length ? h('span', { class: 'places-master-count' }, ui(`${ind.stations.length} 站`, `${ind.stations.length} st`)) : null,
+            ),
+            h(
+              'span',
+              { class: 'places-master-sub nowrap' },
+              h('span', { class: 'places-status-dot ' + statusClass, 'aria-hidden': 'true' }),
+              h('span', { class: 'places-master-sub-text' }, `${ind.typeLabel} · ${statusText}`),
+            ),
+          ),
+          renderDetail: () => {
+            const indLines = ind.stations.length ? (linePanel?.linesForStations(stationTargets(ind.stations)) ?? []) : [];
+            const head = h(
+              'div',
+              { class: 'places-detail-head' },
+              h(
+                'div',
+                {},
+                h('span', { class: 'places-detail-title' }, name),
+                h('span', { class: 'places-detail-sub' }, `${ind.typeLabel} · ${statusText}`),
+              ),
+              h(
+                'span',
+                { class: 'places-detail-actions' },
+                indLines.length
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'btn sm places-lines-btn',
+                        onclick: () => {
+                          linePanel?.openForPlace(name, stationTargets(ind.stations));
+                        },
+                      },
+                      ui(`线路（${indLines.length}）`, `Lines (${indLines.length})`),
+                    )
+                  : null,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn sm',
+                    onclick: () => {
+                      focusPlacePoint(ind.index);
+                      renderPlacesPanel();
+                    },
+                  },
+                  ui('定位产业', 'Focus'),
+                ),
+              ),
+            );
+            const sections: HTMLElement[] = [head];
+            const visibleCatchment = visibleDirect.filter(l => l.evidence === 'catchment');
+            const visibleNearby = visibleDirect.filter(l => l.evidence !== 'catchment');
+            if (visibleCatchment.length) {
+              sections.push(h(
+                'div',
+                { class: 'places-detail-group' },
+                h('div', { class: 'places-detail-sec' }, ui(`覆盖范围内（${visibleCatchment.length}）`, `In catchment (${visibleCatchment.length})`)),
+                ...visibleCatchment.map(l => renderStationRow(l.station)),
+              ));
+            }
+            if (visibleNearby.length) {
+              sections.push(h(
+                'div',
+                { class: 'places-detail-group' },
+                h('div', { class: 'places-detail-sec' }, ui(`附近车站（${visibleNearby.length}）`, `Nearby stations (${visibleNearby.length})`)),
+                ...visibleNearby.map(l => renderStationRow(l.station)),
+              ));
+            }
+            if (visibleTransfer.length) {
+              sections.push(h(
+                'div',
+                { class: 'places-detail-group' },
+                h('div', { class: 'places-detail-sec' }, ui(`经仓库 / 线路中转（${visibleTransfer.length}）`, `Via warehouse / shuttle (${visibleTransfer.length})`)),
+                ...visibleTransfer.map(renderTransferStationRow),
+              ));
+            }
+            if (!visibleDirect.length && !visibleTransfer.length) {
+              sections.push(h('div', { class: 'places-empty' }, ui('该产业附近尚未接入车站', 'No stations serving this industry yet')));
+            }
+            return sections;
+          },
+        });
+      }
+    } else {
+      if (standalone.length) {
+        const key = 'extra:hubs';
+        options.push({
+          key,
+          renderRow: () => h(
+            'button',
+            {
+              type: 'button',
+              role: 'option',
+              class: 'places-master-item',
+              'data-master-key': key,
+              'aria-selected': String(placeMasterKey === key),
+              onclick: () => { selectPlaceMaster(key); },
+            },
+            h(
+              'span',
+              { class: 'places-master-top' },
+              h('span', { class: 'places-master-name' }, ui('独立中转车站', 'Standalone hubs')),
+              h('span', { class: 'places-master-count' }, String(standalone.length)),
+            ),
+          ),
+          renderDetail: () => [
+            h(
+              'div',
+              { class: 'places-detail-group' },
+              h('div', { class: 'places-detail-sec' }, ui(`独立中转车站（${standalone.length}）`, `Standalone hubs (${standalone.length})`)),
+              ...standalone.map(s => renderStationRow(s)),
+            ),
+          ],
+        });
+      }
+      if (warehouses.length) {
+        const key = 'extra:warehouses';
+        options.push({
+          key,
+          renderRow: () => h(
+            'button',
+            {
+              type: 'button',
+              role: 'option',
+              class: 'places-master-item',
+              'data-master-key': key,
+              'aria-selected': String(placeMasterKey === key),
+              onclick: () => { selectPlaceMaster(key); },
+            },
+            h(
+              'span',
+              { class: 'places-master-top' },
+              h('span', { class: 'places-master-name' }, ui('仓库', 'Warehouses')),
+              h('span', { class: 'places-master-count' }, String(warehouses.length)),
+            ),
+          ),
+          renderDetail: () => [
+            h(
+              'div',
+              { class: 'places-detail-group' },
+              h('div', { class: 'places-detail-sec' }, ui(`仓库（${warehouses.length}）`, `Warehouses (${warehouses.length})`)),
+              ...warehouses.map(wh => {
+                const sub = wh.stations.length
+                  ? (wh.directStations.length ? '' : ui('附近：', 'Nearby: '))
+                    + wh.stations.map(s => placeDisplayName(s.point)).join(ui('、', ', '))
+                  : undefined;
+                return h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'places-row' + (placeActiveIndex === wh.index ? ' active' : ''),
+                    onclick: () => {
+                      focusPlacePoint(wh.index);
+                      renderPlacesPanel();
+                    },
+                  },
+                  h('span', { class: 'places-mode-badge warehouse' }, ui('仓', 'W')),
+                  sub
+                    ? h(
+                        'span',
+                        { class: 'places-row-main' },
+                        h('span', { class: 'places-row-name' }, placeDisplayName(wh.point)),
+                        h('span', { class: 'places-row-sub' }, sub),
+                      )
+                    : h('span', { class: 'places-row-name' }, placeDisplayName(wh.point)),
+                  h('span', { class: 'places-row-meta' }, wh.stations.length ? ui(`${wh.stations.length} 站`, `${wh.stations.length} st`) : ''),
+                );
+              }),
+            ),
+          ],
+        });
+      }
+      if (landmarks.length) {
+        const key = 'extra:landmarks';
+        options.push({
+          key,
+          renderRow: () => h(
+            'button',
+            {
+              type: 'button',
+              role: 'option',
+              class: 'places-master-item',
+              'data-master-key': key,
+              'aria-selected': String(placeMasterKey === key),
+              onclick: () => { selectPlaceMaster(key); },
+            },
+            h(
+              'span',
+              { class: 'places-master-top' },
+              h('span', { class: 'places-master-name' }, ui('地标', 'Landmarks')),
+              h('span', { class: 'places-master-count' }, String(landmarks.length)),
+            ),
+          ),
+          renderDetail: () => [
+            h(
+              'div',
+              { class: 'places-detail-group' },
+              h('div', { class: 'places-detail-sec' }, ui(`地标（${landmarks.length}）`, `Landmarks (${landmarks.length})`)),
+              ...landmarks.map(o => h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'places-row' + (placeActiveIndex === o.index ? ' active' : ''),
+                  onclick: () => {
+                    focusPlacePoint(o.index);
+                    renderPlacesPanel();
+                  },
+                },
+                h('span', { class: 'places-mode-badge other' }, ui('标', 'L')),
+                h('span', { class: 'places-row-name' }, placeDisplayName(o.point)),
+                h('span', { class: 'places-row-meta' }, facilityKind(o.point)),
+              )),
+            ),
+          ],
+        });
+      }
+      if (otherFacs.length) {
+        const key = 'extra:others';
+        options.push({
+          key,
+          renderRow: () => h(
+            'button',
+            {
+              type: 'button',
+              role: 'option',
+              class: 'places-master-item',
+              'data-master-key': key,
+              'aria-selected': String(placeMasterKey === key),
+              onclick: () => { selectPlaceMaster(key); },
+            },
+            h(
+              'span',
+              { class: 'places-master-top' },
+              h('span', { class: 'places-master-name' }, ui('维护与其他设施', 'Depots & other')),
+              h('span', { class: 'places-master-count' }, String(otherFacs.length)),
+            ),
+          ),
+          renderDetail: () => [
+            h(
+              'div',
+              { class: 'places-detail-group' },
+              h('div', { class: 'places-detail-sec' }, ui(`维护与其他设施（${otherFacs.length}）`, `Depots & other (${otherFacs.length})`)),
+              ...otherFacs.map(o => h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'places-row' + (placeActiveIndex === o.index ? ' active' : ''),
+                  onclick: () => {
+                    focusPlacePoint(o.index);
+                    renderPlacesPanel();
+                  },
+                },
+                h('span', { class: 'places-mode-badge other' }, ui('设', 'F')),
+                h('span', { class: 'places-row-name' }, placeDisplayName(o.point)),
+                h('span', { class: 'places-row-meta' }, facilityKind(o.point)),
+              )),
+            ),
+          ],
+        });
+      }
+    }
+
+    if (!options.some(o => o.key === placeMasterKey)) {
+      placeMasterKey = options[0]?.key ?? null;
+    }
+    placeMasterKeys = options.map(o => ({ key: o.key, focusIndex: o.focusIndex }));
+    placeDetailRenderers = new Map(options.map(o => [o.key, o.renderDetail]));
+    const active = options.find(o => o.key === placeMasterKey) ?? null;
+
+    placesMaster.replaceChildren(
+      ...(options.length ? options.map(o => o.renderRow()) : [h('div', { class: 'places-empty' }, ui('无匹配项', 'No matches'))]),
+    );
+    placesDetail.replaceChildren(
+      ...(active ? active.renderDetail() : [h('div', { class: 'places-empty' }, ui('没有可显示的地点', 'No places to show'))]),
+    );
+  }
+
+  function stepPlaceMaster(delta: number): void {
+    if (!placeMasterKeys.length) return;
+    const wasInMaster = placesMaster.contains(document.activeElement);
+    const currentIdx = placeMasterKeys.findIndex(o => o.key === placeMasterKey);
+    const nextIdx = currentIdx < 0
+      ? 0
+      : (currentIdx + delta + placeMasterKeys.length) % placeMasterKeys.length;
+    const next = placeMasterKeys[nextIdx];
+    selectPlaceMaster(next.key);
+    const activeEl = placesMaster.querySelector<HTMLElement>('[aria-selected="true"]');
+    activeEl?.scrollIntoView({ block: 'nearest' });
+    if (wasInMaster) activeEl?.focus({ preventScroll: true });
+  }
+
+  for (const tabBtn of placesTabs) {
+    tabBtn.onclick = () => {
+      placeTab = tabBtn.dataset.placesTab as PlaceTab;
+      placeMasterKey = null;
+      renderPlacesPanel();
+    };
+  }
+  placesSearch.oninput = () => {
+    placeQuery = placesSearch.value;
+    renderPlacesPanel();
+  };
+  placesSearch.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && placeQuery) {
+      e.preventDefault();
+      placeQuery = '';
+      placesSearch.value = '';
+      renderPlacesPanel();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      stepPlaceMaster(1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      stepPlaceMaster(-1);
+    } else if (e.key === 'Enter') {
+      const firstRow = placesDetail.querySelector<HTMLButtonElement>('.places-row');
+      if (firstRow) {
+        e.preventDefault();
+        firstRow.click();
+      } else {
+        const active = placeMasterKeys.find(o => o.key === placeMasterKey);
+        if (active?.focusIndex !== undefined) {
+          e.preventDefault();
+          focusPlacePoint(active.focusIndex);
+          renderPlacesPanel();
+        }
+      }
+    }
+  });
+  placesMaster.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      stepPlaceMaster(1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      stepPlaceMaster(-1);
+    } else if (e.key === 'Enter') {
+      const focusedKey = (e.target instanceof HTMLElement ? e.target.closest<HTMLElement>('[data-master-key]')?.dataset.masterKey : undefined) || placeMasterKey;
+      const active = placeMasterKeys.find(o => o.key === focusedKey);
+      if (active) {
+        selectPlaceMaster(active.key);
+        if (active.focusIndex !== undefined) {
+          e.preventDefault();
+          focusPlacePoint(active.focusIndex);
+        }
+      }
+    }
+  });
+  placesSearchClear.onclick = () => {
+    placeQuery = '';
+    placesSearch.value = '';
+    renderPlacesPanel();
+    placesSearch.focus();
   };
 
   const popovers = $$<HTMLDetailsElement>('.map-popover');
+  const layerMenu = $<HTMLDetailsElement>('#layer-menu');
+  const persistentDockPanels = new Set<HTMLDetailsElement>([placesMenu, layerMenu]);
   function closePopovers(): void {
     for (const panel of popovers) panel.open = false;
   }
-  linePanel = createLinePanel(view, { closePopovers });
-  function activatePlaces(): void {
-    closePopovers();
-    linePanel?.collapse();
+  function closeTransientPopovers(): void {
+    for (const panel of popovers) {
+      if (!persistentDockPanels.has(panel)) panel.open = false;
+    }
   }
-  placesSelect.addEventListener('pointerdown', activatePlaces);
-  placesSelect.addEventListener('keydown', e => {
-    if (['Enter', ' ', 'ArrowDown', 'ArrowUp', 'F4'].includes(e.key)) activatePlaces();
+  linePanel = createLinePanel(view, { closePopovers });
+  placesMenu.addEventListener('toggle', () => {
+    if (placesMenu.open) {
+      linePanel?.collapse();
+      renderPlacesPanel();
+      if (window.matchMedia('(pointer: fine)').matches) placesSearch.focus();
+    }
   });
-  $('#layer-menu').addEventListener('toggle', e => {
-    if ((e.currentTarget as HTMLDetailsElement).open) linePanel?.collapse();
+  layerMenu.addEventListener('toggle', () => {
+    if (layerMenu.open) linePanel?.collapse();
   });
   document.addEventListener('pointerdown', e => {
-    if (!(e.target as Element | null)?.closest('.map-popover, #site-language')) closePopovers();
+    if (!(e.target as Element | null)?.closest('.map-popover, #site-language')) closeTransientPopovers();
   });
   document.addEventListener('keydown', e => {
     if (e.defaultPrevented || e.key !== 'Escape' || $('#viewer').hidden) return;
@@ -490,35 +1573,28 @@ export function createViewerController(host: ViewerHost): ViewerController {
   }
 
   function updatePlaceMenus(industry: string): void {
-    placesSelect.replaceChildren(new Option(view.map!.cities.length ? ui('定位城市或设施', 'Find a city or facility') : ui('定位设施', 'Find a facility'), ''));
-    const groups: [string, (p: MapPoint) => unknown][] = [
-      [ui('城市', 'Cities'), p => p.city],
-      [ui('车站、港口与机场', 'Stations, ports, and airports'), p => p.station],
-      [ui('产业', 'Industries'), p => p.industry],
-      [ui('地标', 'Landmarks'), p => p.landmark],
-      [ui('其他设施', 'Other facilities'), p => !p.landmark && !p.city && !p.industry && !p.station],
-    ];
+    const label = view.map!.cities.length ? ui('定位城市或设施', 'Find a city or facility') : ui('定位设施', 'Find a facility');
+    placesSummary.textContent = label;
+    placesSummary.setAttribute('aria-label', label);
+    rebuildPlaceDirectory();
+    placeQuery = '';
+    placesSearch.value = '';
+    placeCityFilter = 'all';
+    placeIndustryFilter = 'all';
+    placeIndustryType = '';
+    placeActiveIndex = null;
+    placeMasterKey = null;
+    placeTab = placeDirectory.cities.length ? 'city' : placeDirectory.industries.length ? 'industry' : 'extra';
+    renderPlacesPanel();
     const coll = new Intl.Collator(locale);
-    for (const [label, test] of groups) {
-      const items = view.points
-        .map((p, i): [MapPoint, number] => [p, i])
-        .filter(([p]) => test(p))
-        .sort((a, b) => coll.compare(a[0].name, b[0].name));
-      if (!items.length) continue;
-      const options = items.map(([p, i]) => {
-        const name = p.missionName && p.missionName !== p.name ? p.name + ' · ' + p.missionName : p.name;
-        return new Option(name, String(i));
-      });
-      placesSelect.append(h('optgroup', { label: ui(`${label}（${items.length}）`, `${label} (${items.length})`) }, options));
-    }
     industryKindSelect.replaceChildren(new Option(ui('全部产业', 'All industries'), ''));
     const types = new Map(
       view.points
         .filter((p): p is MapPoint & { industry: string } => !!p.industry)
         .map(p => [p.industry, p.typeName || p.resourceId || p.industry]),
     );
-    for (const [id, label] of [...types].sort((a, b) => coll.compare(a[1], b[1]))) {
-      industryKindSelect.add(new Option(label, id));
+    for (const [id, typeLabel] of [...types].sort((a, b) => coll.compare(a[1], b[1]))) {
+      industryKindSelect.add(new Option(typeLabel, id));
     }
     industryKindSelect.value = industry;
   }
@@ -1269,6 +2345,7 @@ export function createViewerController(host: ViewerHost): ViewerController {
         activeLoad.cancel(); activeLoad = null; local = null;
       }
       closePopovers();
+      view.setRelationOverlay(null);
       linePanel?.clearTransient();
     },
     prepareLanguageChange(selected: string): LanguageChangeDecision {

@@ -62,7 +62,7 @@ function readSignals(objects, { version, tables, idSlots, counts, ents, edgeAt, 
 export function collectNetwork(lines, ctx) {
   const { tables, idSlots, ents, names, size, U, F, B, version, streetPairs, railSignals, counts, lineType } =
     ctx;
-  const { groups = new Map(), terminals = new Map() } = readStations(lines, ctx) || {};
+  const { groups = new Map(), terminals = new Map(), catchments = new Map() } = readStations(lines, ctx) || {};
   const wantedNodes = new Set([...terminals.values()].flat());
   const slots = idSlots(3),
     networks = new Map();
@@ -210,8 +210,43 @@ export function collectNetwork(lines, ctx) {
     }),
   ]);
   const groupIds = new Set(groups.keys());
-  for (const line of lines) for (const stop of line.stops) groupIds.add(stop.id);
+  const lineGroupIds = new Set();
+  for (const line of lines) for (const stop of line.stops) {
+    groupIds.add(stop.id);
+    lineGroupIds.add(stop.id);
+  }
   const boxes = groupIds.size ? ctx.centers(groupIds) : null;
+  if (ctx.onStationCatchments && groups.size) {
+    const captured = [];
+    for (const [groupId, members] of groups) {
+      const circles = [];
+      for (const stationId of members) {
+        const list = catchments.get(stationId);
+        if (list?.length) circles.push(...list);
+      }
+      let pos = boxes?.get(groupId);
+      if (!pos && !circles.length) {
+        for (const stationId of members) {
+          const nodes = terminals.get(stationId);
+          if (!nodes) continue;
+          for (const node of nodes) {
+            const p = positions.get(node);
+            if (p) { pos = [p[0], p[1]]; break; }
+          }
+          if (pos) break;
+        }
+      }
+      if (!members.length) continue;
+      if (!circles.length && !pos) continue;
+      captured.push({
+        groupId,
+        name: names.of(groupId) || '',
+        pos,
+        circles,
+      });
+    }
+    if (captured.length) ctx.onStationCatchments(captured);
+  }
   const labels = [...groupIds].map((id) => [id, names.of(id) || '', ...(boxes?.get(id) || [])]);
   for (const line of lines)
     for (const stop of line.stops) {
